@@ -24,7 +24,7 @@ from src.spotify_client import (
 from src.models import Track
 
 
-def _build_embed_html(entity: dict) -> str:
+def _build_embed_html(entity: dict, access_token: str = "anonymous-token") -> str:
     """builds a realistic next.js hydration payload inside html markup."""
     payload = {
         "props": {
@@ -32,7 +32,8 @@ def _build_embed_html(entity: dict) -> str:
                 "state": {
                     "data": {
                         "entity": entity,
-                    }
+                    },
+                    "settings": {"session": {"accessToken": access_token}},
                 }
             }
         }
@@ -155,7 +156,11 @@ class TestSpotifyParsingAndCache(unittest.TestCase):
         mock_resp.status_code = 200
         mock_resp.text = _build_embed_html(mock_entity)
         mock_resp.raise_for_status.return_value = None
-        mock_get.return_value = mock_resp
+        metadata_resp = MagicMock()
+        metadata_resp.status_code = 200
+        metadata_resp.json.return_value = {"length": 3}
+        metadata_resp.raise_for_status.return_value = None
+        mock_get.side_effect = [mock_resp, metadata_resp]
 
         client = SpotifyClient()
         tracks = client.fetch_sources(
@@ -178,9 +183,11 @@ class TestSpotifyParsingAndCache(unittest.TestCase):
         self.assertEqual(tracks[2].artist, "The Midnight")
         self.assertIsNone(tracks[2].track_number)
 
-        mock_get.assert_called_once()
-        call_url = mock_get.call_args[0][0]
+        self.assertEqual(mock_get.call_count, 2)
+        call_url = mock_get.call_args_list[0][0][0]
         self.assertIn("open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M", call_url)
+        metadata_url = mock_get.call_args_list[1][0][0]
+        self.assertIn("spclient.wg.spotify.com/playlist/v2/playlist/37i9dQZF1DXcBWIGoYBM5M", metadata_url)
 
     @patch("src.spotify_client.requests.get")
     def test_album_fetch(self, mock_get):
@@ -332,6 +339,94 @@ class TestSpotifyParsingAndCache(unittest.TestCase):
                 json.dump(data, f)
 
             self.assertEqual(len(client.load_cache(sources=sources)), 1)
+
+    def test_cache_sources_are_case_sensitive(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_file = Path(tmp_dir) / "tracks.cache.json"
+            client = SpotifyClient(cache_path=cache_file)
+            source = "https://open.spotify.com/playlist/PLAYLIST_A"
+            client.save_cache([Track(title="Song A", artist="Artist A")], [source])
+
+            self.assertEqual(client.load_cache(sources=[source.lower()]), [])
+            self.assertEqual(len(client.load_cache(sources=[source])), 1)
+
+    def test_cache_rejects_invalid_saved_at(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_file = Path(tmp_dir) / "tracks.cache.json"
+            client = SpotifyClient(cache_path=cache_file)
+            sources = ["https://open.spotify.com/playlist/playlist_A"]
+            tracks = [Track(title="Song A", artist="Artist A", duration_ms=180000)]
+
+            now = int(time.time())
+            for saved_at in (now + 3600, float("nan"), float("inf"), -1, "1000", True):
+                with self.subTest(saved_at=saved_at):
+                    client.save_cache(tracks, sources)
+                    data = json.loads(cache_file.read_text(encoding="utf-8"))
+                    data["saved_at"] = saved_at
+                    cache_file.write_text(json.dumps(data), encoding="utf-8")
+                    self.assertEqual(client.load_cache(sources=sources), [])
+
+            client.save_cache(tracks, sources)
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            data["saved_at"] = now - 1
+            cache_file.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(len(client.load_cache(sources=sources)), 1)
+
+    def test_save_cache_repairs_invalid_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_file = Path(tmp_dir) / "tracks.cache.json"
+            client = SpotifyClient(cache_path=cache_file)
+            sources = [
+                "https://open.spotify.com/playlist/playlist_A",
+                "https://open.spotify.com/playlist/playlist_B",
+            ]
+            client.save_cache([Track(title="Old", artist="Artist")], sources)
+
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            data["saved_at"] = int(time.time()) + 3600
+            cache_file.write_text(json.dumps(data), encoding="utf-8")
+
+            replacement = [Track(title="New", artist="Artist")]
+            client.save_cache(replacement, [sources[0]])
+
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["sources"], [sources[0]])
+            self.assertEqual([track["title"] for track in data["tracks"]], ["New"])
+
+    def test_smaller_disjoint_batch_replaces_cache(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_file = Path(tmp_dir) / "tracks.cache.json"
+            client = SpotifyClient(cache_path=cache_file)
+            batch = [
+                "https://open.spotify.com/playlist/playlist_A",
+                "https://open.spotify.com/playlist/playlist_B",
+            ]
+            client.save_cache([Track(title="Old", artist="Artist")], batch)
+
+            replacement = "https://open.spotify.com/playlist/playlist_C"
+            client.save_cache([Track(title="New", artist="Artist")], [replacement])
+
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["sources"], [replacement])
+            self.assertEqual([track["title"] for track in data["tracks"]], ["New"])
+
+    def test_successful_empty_fetch_replaces_cache(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_file = Path(tmp_dir) / "tracks.cache.json"
+            client = SpotifyClient(cache_path=cache_file)
+            sources = ["https://open.spotify.com/playlist/playlist_A"]
+            client.save_cache(
+                [Track(title="Removed Song", artist="Artist", duration_ms=180000)],
+                sources,
+            )
+
+            with patch.object(client, "fetch_embed_tracks", return_value=[]):
+                result = client.fetch_sources(sources, use_cache_if_available=False)
+
+            self.assertEqual(result, [])
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["tracks"], [])
+            self.assertEqual(data["source_tracks"][sources[0].lower()], [])
 
     def test_extract_primary_artist_matrix(self):
         # solo artists with internal commas

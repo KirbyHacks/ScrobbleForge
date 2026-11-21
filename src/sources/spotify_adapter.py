@@ -1,5 +1,4 @@
-"""spotify adapter implementing the sourceclient interface."""
-import logging
+"""spotify source adapter."""
 import copy
 import json
 from pathlib import Path
@@ -12,6 +11,7 @@ from src.models import Track
 from src.spotify_client import (
     SpotifyClient,
     SpotifyIngestionError,
+    extract_primary_artist,
     parse_spotify_reference,
     _USER_AGENT,
 )
@@ -24,14 +24,12 @@ from .exceptions import (
     extract_http_metadata,
 )
 
-logger = logging.getLogger("scrobbler.sources.spotify")
-
 
 class SpotifyAdapter(SourceClient):
-    """adapter bridging the existing spotifyclient to the canonical sourceclient interface."""
+    """bridge spotifyclient into the source contract."""
 
     provider_id: str = "spotify"
-    cache_schema_version: int = 2
+    cache_schema_version: int = 4
 
     def __init__(
         self,
@@ -64,7 +62,7 @@ class SpotifyAdapter(SourceClient):
             self._client.enrich_track_metadata(track)
 
     def load_legacy_cache(self, urls: List[str]):
-        """read the old batch without guessing which source owns a track."""
+        """read the old batch without guessing source ownership."""
         if not isinstance(self._legacy_cache_path, (str, Path)):
             return None
         reader = copy.copy(self._client)
@@ -95,7 +93,7 @@ class SpotifyAdapter(SourceClient):
 
     @classmethod
     def supports_url(cls, url: str) -> bool:
-        """check whether the given url or uri is a supported spotify source."""
+        """return true for supported spotify references."""
         return parse_spotify_reference(url) is not None
 
     @staticmethod
@@ -103,7 +101,7 @@ class SpotifyAdapter(SourceClient):
         item: Union[Track, Dict[str, Any]],
         source_uri: Optional[str] = None,
     ) -> CanonicalTrack:
-        """transform a track instance or raw spotify dictionary into a canonicaltrack."""
+        """convert a legacy track or raw spotify dict to canonicaltrack."""
         if isinstance(item, Track):
             return to_canonical_track(item, provider_id="spotify", source_uri=source_uri)
 
@@ -127,7 +125,7 @@ class SpotifyAdapter(SourceClient):
             if not artists:
                 subtitle_artist = item.get("artist") or item.get("subtitle")
                 if subtitle_artist and str(subtitle_artist).strip():
-                    artists.append(str(subtitle_artist).strip())
+                    artists.append(extract_primary_artist(str(subtitle_artist).strip()))
 
             album_name: Optional[str] = None
             album_obj = item.get("album")
@@ -179,7 +177,7 @@ class SpotifyAdapter(SourceClient):
                 if not album_artist:
                     subtitle = album_obj.get("subtitle")
                     if subtitle and str(subtitle).strip():
-                        album_artist = str(subtitle).strip()
+                        album_artist = extract_primary_artist(str(subtitle).strip())
             if not album_artist:
                 raw_aa = item.get("album_artist") or item.get("albumArtist")
                 if raw_aa and str(raw_aa).strip():
@@ -217,7 +215,7 @@ class SpotifyAdapter(SourceClient):
         urls: List[str],
         use_cache_if_available: bool = True,
     ) -> List[CanonicalTrack]:
-        """fetch tracks from spotify urls using spotifyclient and convert to canonical tracks."""
+        """return canonical tracks for spotify sources."""
         for url in urls:
             if not self.supports_url(url):
                 raise UnsupportedSourceError(
@@ -270,7 +268,7 @@ class SpotifyAdapter(SourceClient):
         return canonical_tracks
 
     def check_health(self) -> bool:
-        """lightweight reachability check against spotify public embed service."""
+        """check the public embed service."""
         try:
             resp = requests.head(
                 "https://open.spotify.com/embed",

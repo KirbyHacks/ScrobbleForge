@@ -48,7 +48,6 @@ class QuotaTracker:
             conn.commit()
 
     def record_scrobble(self, artist: str, title: str, timestamp: Optional[int] = None):
-        """records a scrobble timestamp for rolling window tracking."""
         ts = timestamp if timestamp is not None else int(time.time())
         with self._connection() as conn:
             cursor = conn.cursor()
@@ -96,14 +95,13 @@ class QuotaTracker:
         return False, 60
 
     def get_total_scrobbles(self) -> int:
-        """returns total historical scrobbles in the database."""
+        """returns the retained ledger row count."""
         with self._connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM scrobbles")
             return cursor.fetchone()[0]
 
     def set_state(self, key: str, value: str):
-        """saves a key-value pair in app_state."""
         with self._connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -113,7 +111,6 @@ class QuotaTracker:
             conn.commit()
 
     def get_state(self, key: str, default: Optional[str] = None) -> Optional[str]:
-        """reads a key-value pair from app_state."""
         with self._connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT value FROM app_state WHERE key = ?", (key,))

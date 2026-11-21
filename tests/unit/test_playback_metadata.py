@@ -139,6 +139,15 @@ def test_now_playing_temporary_failure_does_not_block_scrobble():
     engine.lastfm.scrobble.assert_called_once()
 
 
+def test_now_playing_http_server_error_stays_best_effort():
+    client = LastFMClient.__new__(LastFMClient)
+    client.network = MagicMock()
+    client.network.update_now_playing.side_effect = pylast.WSError(
+        client.network, 503, "Connection to the API failed with HTTP code 503"
+    )
+    assert client.update_now_playing(Track("Song", "Artist")) is False
+
+
 def test_now_playing_programming_errors_are_visible():
     client = LastFMClient.__new__(LastFMClient)
     client.network = MagicMock()

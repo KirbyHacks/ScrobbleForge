@@ -31,7 +31,7 @@ def extract_http_metadata(exc: Exception) -> Tuple[Optional[int], Optional[int]]
 
             if retry_after is None:
                 headers = getattr(resp, "headers", None)
-                if isinstance(headers, dict) or hasattr(headers, "get"):
+                if hasattr(headers, "get"):
                     raw_ra = headers.get("Retry-After") or headers.get("retry-after")
                     if raw_ra is not None:
                         try:

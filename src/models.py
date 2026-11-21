@@ -24,12 +24,10 @@ class Track:
 
     @property
     def duration_sec(self) -> int:
-        """returns track duration in seconds."""
         return int(self.duration_ms / 1000)
 
     @property
     def formatted_duration(self) -> str:
-        """returns formatted duration like 3m 42s."""
         sec = self.duration_sec
         minutes = sec // 60
         seconds = sec % 60
@@ -37,7 +35,6 @@ class Track:
 
     @property
     def display_name(self) -> str:
-        """returns artist and title formatted for display."""
         return f"{self.artist} - {self.title}"
 
     def to_dict(self) -> dict:

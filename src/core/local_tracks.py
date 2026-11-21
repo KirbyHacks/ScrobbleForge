@@ -20,7 +20,7 @@ def load_local_fallback_tracks(file_path: Path) -> List[Track]:
 
     if suffix == ".json":
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
                 if isinstance(data, list):
                     for item in data:
@@ -31,7 +31,7 @@ def load_local_fallback_tracks(file_path: Path) -> List[Track]:
 
     elif suffix == ".csv":
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8-sig") as f:
                 reader = csv.DictReader(f)
                 for row in reader:
                     title = row.get("Track Name") or row.get("title") or row.get("Track")
@@ -53,7 +53,7 @@ def load_local_fallback_tracks(file_path: Path) -> List[Track]:
 
     else:
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8-sig") as f:
                 for line in f:
                     line = line.strip()
                     if not line or line.startswith("#"):
@@ -64,4 +64,23 @@ def load_local_fallback_tracks(file_path: Path) -> List[Track]:
         except Exception as e:
             logger.warning(f"Could not parse text track list: {e}")
 
-    return tracks
+    valid_tracks = []
+    for track in tracks:
+        if (
+            not all(isinstance(value, str) for value in
+                    (track.title, track.artist, track.album, track.album_artist, track.source_name))
+            or not track.title.strip()
+            or not track.artist.strip()
+            or type(track.duration_ms) is not int
+            or track.duration_ms < 0
+            or (track.track_number is not None
+                and (type(track.track_number) is not int or track.track_number <= 0))
+            or any(value is not None and not isinstance(value, str)
+                   for value in (track.spotify_id, track.provider_id))
+        ):
+            logger.warning("Skipping malformed track in %s", path)
+            continue
+        track.title = track.title.strip()
+        track.artist = track.artist.strip()
+        valid_tracks.append(track)
+    return valid_tracks

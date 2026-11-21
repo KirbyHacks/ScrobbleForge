@@ -1,5 +1,6 @@
 """load independent sources through the provider registry."""
 import logging
+import math
 import time
 from pathlib import Path
 from typing import List, Optional
@@ -46,37 +47,37 @@ class SourceIngestionService:
     def _client(self, provider: str):
         if provider not in self._clients:
             options = dict(self.provider_options.get(provider, {}))
-            # the service owns persistence; providers must report fresh failures.
-            options["cache_path"] = None
-            options.setdefault("ttl_hours", self.ttl_hours)
+            # built-in providers must not persist or serve their own batches.
             if provider == "spotify":
+                options["cache_path"] = None
+                options.setdefault("ttl_hours", self.ttl_hours)
                 options.setdefault("client_id", self.client_id)
                 options.setdefault("client_secret", self.client_secret)
                 options["managed_cache"] = True
                 options["legacy_cache_path"] = self.cache_path
                 if self._spotify_client is not None:
                     options.setdefault("client", self._spotify_client)
-            if provider == "youtube" and self.youtube_api_key:
-                options.setdefault("api_key", self.youtube_api_key)
+            elif provider == "youtube":
+                options["cache_path"] = None
+                options.setdefault("ttl_hours", self.ttl_hours)
+                if self.youtube_api_key:
+                    options.setdefault("api_key", self.youtube_api_key)
             client = SourceFactory.create_client(provider, **options)
             if client is None:
                 raise UnsupportedSourceError(f"No provider registered for '{provider}'")
             self._clients[provider] = client
         return self._clients[provider]
 
-    @property
-    def spotify_client(self):
-        """retain the old accessor for callers using the spotify adapter."""
-        return self._client("spotify")._client
-
     def _migrate_legacy(self, sources: List[str]) -> None:
         if self._cache.entries or self._legacy_batch is not None or not sources:
             return
-        providers = list(dict.fromkeys(SourceFactory.detect_source_type(url) for url in sources))
-        for provider in providers:
+        by_provider = {}
+        for url in sources:
+            by_provider.setdefault(SourceFactory.detect_source_type(url), []).append(url)
+        now = time.time()
+        for provider, urls in by_provider.items():
             if provider == "unknown":
                 continue
-            urls = [url for url in sources if SourceFactory.detect_source_type(url) == provider]
             try:
                 client = self._client(provider)
                 legacy = client.load_legacy_cache(urls)
@@ -86,12 +87,17 @@ class SourceIngestionService:
             if legacy is None:
                 continue
             tracks, grouped, saved_at = legacy
+            if not isinstance(saved_at, (int, float)) or not math.isfinite(saved_at) or not 0 <= saved_at <= now:
+                continue
+            rows = list(tracks) + [track for group in grouped.values() for track in group]
+            if not all(valid_source_track(track, provider) for track in rows):
+                continue
             version = getattr(client, "cache_schema_version", 1)
             if grouped:
                 self._cache.write_many([(provider, url, version, rows, saved_at)
                                         for url, rows in grouped.items()])
-            elif len(providers) == 1:
-                # an old batch without source ownership stays whole until a full refresh.
+            elif len(by_provider) == 1:
+                # an unowned old batch stays whole until every source refreshes.
                 self._legacy_batch = (list(sources), tracks, saved_at)
 
     def fetch_sources_with_report(self, sources: List[str], use_cache_if_available: bool = True) -> SourceLoadReport:
@@ -201,5 +207,9 @@ class SourceIngestionService:
         return self.last_report.sources
 
     def enrich_track_metadata(self, track: Track) -> None:
-        if track.provider_id:
+        if not track.provider_id:
+            return
+        try:
             self._client(track.provider_id).enrich_track_metadata(track)
+        except Exception as exc:
+            logger.warning("Metadata enrichment failed (%s): %s", track.provider_id, exc)

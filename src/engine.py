@@ -41,7 +41,7 @@ def is_transient_error(exc: Exception) -> bool:
         if isinstance(exc, pylast.WSError):
             status = str(getattr(exc, "status", ""))
             details = str(getattr(exc, "details", "")).lower()
-            if status in ("11", "16", "26", "29") or any(
+            if status in ("11", "16", "26", "29") or (status.isdigit() and int(status) >= 500) or any(
                 term in details for term in ("offline", "temporarily unavailable", "rate limit", "busy", "service")
             ):
                 return True

@@ -416,6 +416,44 @@ class TestSourceFactory(unittest.TestCase):
             with self.assertRaises(SourceError):
                 SourceFactory.fetch_all_sources(["spotify:playlist:A", "dummy:playlist:B"])
 
+    def test_provider_construction_failure_is_isolated(self):
+        """a broken provider constructor fails only its own sources, not the whole report."""
+        class WorkingClient(SourceClient):
+            provider_id = "working"
+
+            @classmethod
+            def supports_url(cls, url: str) -> bool:
+                return url.startswith("working:")
+
+            def fetch_sources(self, urls: List[str], use_cache_if_available: bool = True) -> List[CanonicalTrack]:
+                return [CanonicalTrack(title="kept", artists=["Artist"], provider_id="working")]
+
+            def check_health(self) -> bool:
+                return True
+
+        class BrokenClient(WorkingClient):
+            provider_id = "broken"
+
+            def __init__(self, token):
+                self.token = token
+
+            @classmethod
+            def supports_url(cls, url: str) -> bool:
+                return url.startswith("broken:")
+
+        SourceFactory.register_provider("working", WorkingClient)
+        SourceFactory.register_provider("broken", BrokenClient)
+        report = SourceFactory.fetch_sources_with_report(["broken:playlist:1", "working:playlist:2"])
+
+        self.assertTrue(report.has_failures)
+        self.assertEqual([url for url, _ in report.failed_sources], ["broken:playlist:1"])
+        self.assertIsInstance(report.failed_sources[0][1], TypeError)
+        self.assertEqual([track.title for track in report.tracks], ["kept"])
+
+        single = SourceFactory.fetch_sources_with_report(["broken:playlist:1"])
+        self.assertTrue(single.has_failures)
+        self.assertEqual(single.tracks, [])
+
     def test_register_provider_rejects_instance_method_supports_url(self):
         """verify that registering a provider with an instance method supports_url raises typeerror."""
         class InvalidInstanceClient(SourceClient):

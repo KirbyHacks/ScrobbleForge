@@ -32,6 +32,23 @@ def response(data, status=200):
     return result
 
 
+def spotify_embed(entity, access_token="anonymous-token"):
+    return {"props": {"pageProps": {"state": {
+        "data": {"entity": entity},
+        "settings": {"session": {"accessToken": access_token}},
+    }}}}
+
+
+def spotify_get(embed_payload, metadata_length=1):
+    def get(url, **kwargs):
+        if "spclient.wg.spotify.com" in url:
+            if metadata_length is None:
+                raise AssertionError("metadata requested for a malformed embed")
+            return response({"length": metadata_length})
+        return response(embed_payload)
+    return get
+
+
 class ClockStop:
     def __init__(self, clock):
         self.clock = clock
@@ -165,12 +182,12 @@ def test_malformed_spotify_refresh_preserves_existing_queue(tmp_path, monkeypatc
     source = "spotify:playlist:" + "A" * 22
     good = {"type": "playlist", "name": "list", "trackList": [
         {"title": "song", "subtitle": "artist", "uri": "spotify:track:" + "B" * 22}]}
-    monkeypatch.setattr("src.spotify_client.requests.get", lambda *a, **k: response(good))
+    monkeypatch.setattr("src.spotify_client.requests.get", spotify_get(spotify_embed(good)))
     service = SourceIngestionService(cache_path=tmp_path / "cache.json")
     tracks = service.fetch_sources([source], False)
     tracker = QuotaTracker(tmp_path / "state.db")
     queue = QueueManager(tracks, tracker, shuffle=False, loop=False)
-    monkeypatch.setattr("src.spotify_client.requests.get", lambda *a, **k: response(payload))
+    monkeypatch.setattr("src.spotify_client.requests.get", spotify_get(payload, metadata_length=None))
     queue.update_tracks(service.fetch_sources([source], False))
     assert queue.total_tracks == 1
     assert service.last_report.has_failures

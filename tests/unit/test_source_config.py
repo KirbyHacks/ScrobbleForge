@@ -122,6 +122,16 @@ class TestSourceConfig(unittest.TestCase):
         self.assertEqual(cfg.sources.sources, ["https://open.spotify.com/playlist/legacy_fallback"])
         self.assertEqual(cfg.spotify.sources, ["https://open.spotify.com/playlist/legacy_fallback"])
 
+    def test_separator_only_sources_use_next_nonempty_fallback(self):
+        os.environ["MUSIC_SOURCES"] = " , , "
+        os.environ["SPOTIFY_TRACK_URL"] = " , "
+        os.environ["SPOTIFY_PLAYLIST_URL"] = "spotify:playlist:legacy"
+
+        cfg = AppConfig.from_env()
+
+        self.assertEqual(cfg.sources.sources, ["spotify:playlist:legacy"])
+        self.assertEqual(cfg.spotify.sources, ["spotify:playlist:legacy"])
+
     def test_both_generic_and_legacy_empty(self):
         """verify empty sources list when all source variables are unset or blank."""
         os.environ["MUSIC_SOURCES"] = ""

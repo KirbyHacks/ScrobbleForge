@@ -1,5 +1,5 @@
 """youtube source adapter implementing the sourceclient interface."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
@@ -23,7 +23,7 @@ from .exceptions import (
 
 logger = logging.getLogger("scrobbler.sources.youtube")
 
-# allowed hostnames for strict url validation and spoofing defense
+# strict hosts; reject spoofed suffixes
 _ALLOWED_HOSTS: Set[str] = {
     "youtube.com",
     "www.youtube.com",
@@ -32,7 +32,7 @@ _ALLOWED_HOSTS: Set[str] = {
     "youtu.be",
 }
 
-# standard request headers for desktop youtubei web client emulation
+# desktop youtubei web client
 _YOUTUBEI_HEADERS: Dict[str, str] = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -46,7 +46,7 @@ _YOUTUBEI_HEADERS: Dict[str, str] = {
     "Referer": "https://music.youtube.com/",
 }
 
-# client context for youtube music internal api (web_remix)
+# youtube music web client context
 _CLIENT_CONTEXT: Dict[str, Any] = {
     "client": {
         "clientName": "WEB_REMIX",
@@ -56,21 +56,16 @@ _CLIENT_CONTEXT: Dict[str, Any] = {
     }
 }
 
-# regex patterns for cleaning noise from raw youtube video titles
+# strip video labels and quality tags, but keep version labels like (live)
 _CLEAN_TITLE_PATTERNS: List[str] = [
-    # trailing pipe tags like: | (music video), | music video, | fan edit, | lyric video
-    r"\s*\|\s*[\(\[]?\s*(?:official\s+)?(?:music\s+video|video|audio|visualizer|fan\s+edit|lyrics?)\s*[\)\]]?",
-    # bracketed or parenthesized video/visualizer labels: (official video), [official music video], (music video), (visualizer), etc.
-    r"\s*[\(\[]\s*(?:official\s+)?(?:music\s+)?video\s*[\)\]]",
+    r"\s*[\(\[]\s*(?:official\s+)?(?:(?:hd|hq|4k|8k)\s+)?(?:music\s+)?video(?:\s+(?:hd|hq|4k|8k))?\s*[\)\]]",
     r"\s*[\(\[]\s*official\s+audio\s*[\)\]]",
     r"\s*[\(\[]\s*(?:official\s+)?visualizer\s*[\)\]]",
-    # lyric video tags: (lyrics), [lyric video], (official lyric video), etc.
     r"\s*[\(\[]\s*(?:official\s+)?lyric(?:s)?(?:\s+video)?\s*[\)\]]",
-    # keep version labels in the title.
-    # standalone (audio) when in brackets or parens
     r"\s*[\(\[]\s*audio\s*[\)\]]",
-    # remove video quality labels.
     r"\s*[\(\[]\s*(?:hd|hq|4k|8k)\s*[\)\]]",
+    # a pipe tag only at the end; "artist | song" keeps its separator
+    r"\s*\|\s*[\(\[]?\s*(?:official\s+)?(?:music\s+video|video|audio|visualizer|fan\s+edit|lyrics?)\s*[\)\]]?\s*$",
 ]
 
 
@@ -80,7 +75,7 @@ class ItemOmission:
 
     video_id: Optional[str]
     title: Optional[str]
-    reason: str  # "unavailable_item", "ambiguous_metadata", "private_video", "deleted_video"
+    reason: str  # unavailable_item, ambiguous_metadata, private_video, deleted_video, private_or_deleted
     details: str
 
 
@@ -200,15 +195,14 @@ class YouTubeMetadataNormalizer:
             if norm_channel.endswith(" - Topic"):
                 topic_artist = cls.normalize_artist(norm_channel[:-8].strip())
                 if cls.is_valid_artist(topic_artist):
-                    # artist names can contain commas and '&'.
-                    # match the full name before splitting artists.
+                    # match the full topic name first; it can contain commas and '&'.
                     for delim in delimiters:
                         prefix = topic_artist + delim
                         if cleaned.lower().startswith(prefix.lower()):
                             title = cleaned[len(prefix):].strip()
                             if title:
                                 return title, [topic_artist], "reliable_parsed"
-                    # check if the title explicitly includes the topic artist as a prefix delimiter
+                    # explicit feature prefix, e.g. 'main artist feat. guest - title'
                     for delim in delimiters:
                         if delim in cleaned:
                             parts = cleaned.split(delim, 1)
@@ -224,7 +218,7 @@ class YouTubeMetadataNormalizer:
                                 if any(a.lower() == topic_artist.lower() for a in valid_artists):
                                     return title_raw, valid_artists, "reliable_parsed"
 
-                    # otherwise, title delimiters are part of the song title/version suffix
+                    # otherwise delimiters belong to the song title or version suffix
                     return cleaned, [topic_artist], "topic_channel"
 
         if channel_title:
@@ -236,7 +230,6 @@ class YouTubeMetadataNormalizer:
                     if title:
                         return title, [channel_artist], "reliable_parsed"
 
-        # if not a topic channel, check for standard artist - title delimiters
         for delim in delimiters:
             if delim in cleaned:
                 parts = cleaned.split(delim, 1)
@@ -254,7 +247,6 @@ class YouTubeMetadataNormalizer:
                     if valid_artists:
                         return title_raw, valid_artists, "reliable_parsed"
 
-        # ambiguous metadata: artist cannot be determined with adequate confidence
         return cleaned, [], "ambiguous"
 
     @classmethod
@@ -308,15 +300,18 @@ class YouTubeMetadataNormalizer:
 
         parts = time_str.strip().split(":")
         try:
-            if len(parts) == 2:
-                mins, secs = int(parts[0]), int(parts[1])
-                return (mins * 60 + secs) * 1000
-            elif len(parts) == 3:
-                hrs, mins, secs = int(parts[0]), int(parts[1]), int(parts[2])
-                return (hrs * 3600 + mins * 60 + secs) * 1000
+            values = [int(part) for part in parts]
         except (ValueError, TypeError):
             return None
-        return None
+        if len(values) == 2:
+            seconds = values[0] * 60 + values[1]
+        elif len(values) == 3:
+            seconds = values[0] * 3600 + values[1] * 60 + values[2]
+        else:
+            return None
+        if seconds <= 0 or min(values) < 0:
+            return None
+        return seconds * 1000
 
 
 class YouTubeAdapter(SourceClient):
@@ -329,15 +324,15 @@ class YouTubeAdapter(SourceClient):
         api_key: Optional[str] = None,
         session: Optional[requests.Session] = None,
         timeout: float = 10.0,
-        max_pages: int = 20,
+        max_pages: Optional[int] = None,
         cache_path: Optional[Path] = None,
         ttl_hours: float = 12.0,
     ):
         raw_key = str(api_key).strip() if api_key else ""
-        self.api_key = raw_key if raw_key and "placeholder" not in raw_key.lower() and "your_" not in raw_key.lower() else None
+        self.api_key = raw_key or None
         self._session = session or requests.Session()
         self.timeout = float(timeout)
-        self.max_pages = int(max_pages)
+        self.max_pages = int(max_pages) if max_pages is not None else None
         self.cache_path = Path(cache_path) if cache_path else None
         self.ttl_hours = float(ttl_hours)
         self.last_omissions: List[ItemOmission] = []
@@ -392,8 +387,7 @@ class YouTubeAdapter(SourceClient):
             raise exc
         raise SourceError(f"{context_msg}: {safe_exc_str}") from exc
 
-    # reload cached tracks with the new album and title rules.
-    cache_schema_version: int = 5
+    cache_schema_version: int = 6
 
     @staticmethod
     def _linked_album(runs: List[Dict[str, Any]]) -> Optional[str]:
@@ -407,6 +401,31 @@ class YouTubeAdapter(SourceClient):
                 if name:
                     names.add(name)
         return next(iter(names)) if len(names) == 1 else None
+
+    @staticmethod
+    def _find_continuation(
+        container: Dict[str, Any], items: List[Dict[str, Any]]
+    ) -> Tuple[bool, Optional[str]]:
+        """return whether another page exists and its token."""
+        has_continuation = bool(container.get("continuations"))
+        for continuation in container.get("continuations") or []:
+            if not isinstance(continuation, dict):
+                continue
+            token = (continuation.get("nextContinuationData") or {}).get("continuation")
+            if not token:
+                endpoint = continuation.get("continuationEndpoint") or {}
+                token = (endpoint.get("continuationCommand") or {}).get("token")
+            if isinstance(token, str) and token:
+                return True, token
+        for item in items:
+            renderer = item.get("continuationItemRenderer") if isinstance(item, dict) else None
+            if renderer:
+                has_continuation = True
+                endpoint = renderer.get("continuationEndpoint") or {}
+                token = (endpoint.get("continuationCommand") or {}).get("token")
+                if isinstance(token, str) and token:
+                    return True, token
+        return has_continuation, None
 
     def _load_cache(self, urls: List[str]) -> Optional[List[CanonicalTrack]]:
         """read cached tracks when sources, version, and age match."""
@@ -507,7 +526,6 @@ class YouTubeAdapter(SourceClient):
         playlist_title: Optional[str] = None,
     ) -> Optional[CanonicalTrack]:
         """read track metadata or record why an item was skipped."""
-        # check display policy and playability
         display_policy = renderer.get("musicItemRendererDisplayPolicy")
         if display_policy == "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT":
             self.last_omissions.append(
@@ -527,7 +545,7 @@ class YouTubeAdapter(SourceClient):
             video_id = item_data.get("videoId")
 
         if not video_id:
-            # check overlay or navigation endpoints
+            # thumbnail overlay fallback
             overlay = renderer.get("overlay", {}).get("musicItemThumbnailOverlayRenderer", {})
             nav = overlay.get("content", {}).get("musicPlayButtonRenderer", {}).get("playNavigationEndpoint", {})
             video_id = nav.get("watchEndpoint", {}).get("videoId")
@@ -574,7 +592,7 @@ class YouTubeAdapter(SourceClient):
             )
             return None
 
-        # prefer the duration column when it is available.
+        # fixed column carries the duration
         duration_ms: Optional[int] = None
         fixed_cols = renderer.get("fixedColumns", [])
         if fixed_cols:
@@ -587,7 +605,7 @@ class YouTubeAdapter(SourceClient):
                 dur_text = fixed_runs[0].get("text", "").strip()
                 duration_ms = YouTubeMetadataNormalizer.parse_time_duration(dur_text)
 
-        # the third text column contains the album.
+        # album only from an album page link
         album_name: Optional[str] = None
         if len(flex_cols) > 2:
             album_runs = (
@@ -598,7 +616,7 @@ class YouTubeAdapter(SourceClient):
             )
             album_name = self._linked_album(album_runs)
 
-        # read artists and any missing album or duration from the subtitle.
+        # artists and fallback album/duration come from the subtitle
         structured_artists: List[str] = []
         has_artist_page_type = False
 
@@ -609,7 +627,7 @@ class YouTubeAdapter(SourceClient):
                 .get("text", {})
                 .get("runs", [])
             )
-            # partition subtitle runs by delimiter ' • ' or '•'
+            # split subtitle runs on bullets
             segments: List[List[Dict[str, Any]]] = [[]]
             for run in subtitle_runs:
                 txt = run.get("text", "")
@@ -636,13 +654,12 @@ class YouTubeAdapter(SourceClient):
                     if page_type == "MUSIC_PAGE_TYPE_ARTIST":
                         has_artist_page_type = True
                     elif page_type == "MUSIC_PAGE_TYPE_USER_CHANNEL":
-                        # explicit uploader channel -> do not treat as music artist
+                        # uploader channel, not a music artist
                         continue
                     norm_a = YouTubeMetadataNormalizer.normalize_artist(txt)
                     if YouTubeMetadataNormalizer.is_valid_artist(norm_a):
                         structured_artists.append(norm_a)
 
-            # check remaining segments for album and duration
             for seg in segments[1:]:
                 if not seg:
                     continue
@@ -663,18 +680,10 @@ class YouTubeAdapter(SourceClient):
         final_title: str = ""
 
         if has_artist_page_type and structured_artists:
-            # use the artist identified by youtube music.
             final_artists = structured_artists
             cln_t = YouTubeMetadataNormalizer.clean_title(raw_title)
-            primary = final_artists[0].lower()
-            if cln_t.lower().startswith(primary + " - "):
-                final_title = cln_t[len(final_artists[0]) + 3:].strip()
-            elif cln_t.lower().startswith(primary + " – "):
-                final_title = cln_t[len(final_artists[0]) + 3:].strip()
-            elif cln_t.lower().startswith(primary + " — "):
-                final_title = cln_t[len(final_artists[0]) + 3:].strip()
-            else:
-                final_title = cln_t
+            prefix = final_artists[0].lower() + " - "
+            final_title = cln_t[len(prefix):].strip() if cln_t.lower().startswith(prefix) else cln_t
         elif confidence in ("reliable_parsed", "topic_channel") and parsed_artists:
             # prefer an explicit artist in the title over the uploader.
             final_title = parsed_title
@@ -684,7 +693,6 @@ class YouTubeAdapter(SourceClient):
                 if YouTubeMetadataNormalizer.is_valid_artist(a)
             ]
         elif structured_artists:
-            # use the artist listed in the subtitle.
             final_artists = structured_artists
             final_title = YouTubeMetadataNormalizer.clean_title(raw_title)
 
@@ -747,7 +755,6 @@ class YouTubeAdapter(SourceClient):
                     playlist_title = runs[0].get("text")
                     break
 
-
         alerts = data.get("alerts", [])
         if alerts:
             for alert in alerts:
@@ -804,20 +811,18 @@ class YouTubeAdapter(SourceClient):
                 if shelf:
                     break
 
-        if not contents_dict or shelf is None:
+        if shelf is None:
             raise SourceError(
                 f"YouTube playlist '{source_url}' not found, unavailable, or private. "
                 "Ensure the playlist exists and its privacy is set to Public or Unlisted."
             )
 
         raw_items = shelf.get("contents", [])
-        continuation_token = None
-        continuations = shelf.get("continuations", [])
-        if continuations:
-            continuation_token = (
-                continuations[0]
-                .get("nextContinuationData", {})
-                .get("continuation")
+        has_more, continuation_token = self._find_continuation(shelf, raw_items)
+        if has_more and not continuation_token:
+            raise SourceError(
+                f"YouTube playlist '{source_url}' has a continuation without a token. "
+                "Incomplete playlist cannot be safely ingested."
             )
 
         canonical_tracks: List[CanonicalTrack] = []
@@ -830,7 +835,6 @@ class YouTubeAdapter(SourceClient):
                 if track is not None:
                     canonical_tracks.append(track)
 
-
         page_count = 1
         seen_tokens: Set[str] = set()
 
@@ -841,7 +845,7 @@ class YouTubeAdapter(SourceClient):
                     f"repeated continuation token '{continuation_token}'. "
                     "Incomplete playlist cannot be safely ingested."
                 )
-            if page_count >= self.max_pages:
+            if self.max_pages is not None and page_count >= self.max_pages:
                 raise SourceError(
                     f"YouTube playlist '{source_url}' exceeded maximum page limit "
                     f"({self.max_pages}) with additional tracks remaining. "
@@ -886,15 +890,12 @@ class YouTubeAdapter(SourceClient):
                     if track is not None:
                         canonical_tracks.append(track)
 
-            c_conts = cont_shelf.get("continuations", [])
-            if c_conts:
-                continuation_token = (
-                    c_conts[0]
-                    .get("nextContinuationData", {})
-                    .get("continuation")
+            has_more, continuation_token = self._find_continuation(cont_shelf, c_items)
+            if has_more and not continuation_token:
+                raise SourceError(
+                    f"YouTube playlist pagination token missing on page {page_count} "
+                    f"for '{source_url}'."
                 )
-            else:
-                continuation_token = None
 
         if total_raw_items > 0 and len(canonical_tracks) == 0:
             raise SourceError(
@@ -922,9 +923,9 @@ class YouTubeAdapter(SourceClient):
             resp.raise_for_status()
             data = resp.json()
         except Exception as exc:
-            # fallback to oembed if player endpoint fails with non-auth/non-ratelimit error
+            # only unavailable-video failures fall back to oembed
             status_code, _ = extract_http_metadata(exc)
-            if status_code in (401, 403, 429):
+            if status_code in (401, 403, 408, 429) or (status_code is not None and status_code >= 500):
                 self._translate_request_error(exc, f"YouTube player endpoint failed for '{source_url}'")
             return self._fetch_track_oembed(video_id, source_url)
 
@@ -942,7 +943,7 @@ class YouTubeAdapter(SourceClient):
 
         duration_ms = length_sec * 1000 if length_sec > 0 else None
 
-        title, artists, confidence = YouTubeMetadataNormalizer.extract_artist_and_title(
+        title, artists, _ = YouTubeMetadataNormalizer.extract_artist_and_title(
             raw_title, channel_title=author
         )
         artists = [
@@ -988,7 +989,7 @@ class YouTubeAdapter(SourceClient):
         raw_title = data.get("title", "").strip()
         author = data.get("author_name", "").strip()
 
-        title, artists, confidence = YouTubeMetadataNormalizer.extract_artist_and_title(
+        title, artists, _ = YouTubeMetadataNormalizer.extract_artist_and_title(
             raw_title, channel_title=author
         )
         artists = [
@@ -1035,7 +1036,7 @@ class YouTubeAdapter(SourceClient):
                     )
                 seen_page_tokens.add(page_token)
 
-            if page_count >= self.max_pages:
+            if self.max_pages is not None and page_count >= self.max_pages:
                 raise SourceError(
                     f"YouTube Data API v3 playlist '{source_url}' exceeded maximum page limit "
                     f"({self.max_pages}) with additional tracks remaining. "
@@ -1102,7 +1103,7 @@ class YouTubeAdapter(SourceClient):
             valid_items.append(item)
             video_ids_to_query.append(video_id)
 
-        # batch query videos.list in chunks of 50 to retrieve iso 8601 durations efficiently
+        # videos.list fills durations and descriptions in chunks of 50
         duration_map: Dict[str, Optional[int]] = {}
         video_snippets: Dict[str, Dict[str, Any]] = {}
         for i in range(0, len(video_ids_to_query), 50):
@@ -1111,7 +1112,7 @@ class YouTubeAdapter(SourceClient):
                 v_resp = self._session.get(
                     "https://www.googleapis.com/youtube/v3/videos",
                     params={
-                        "part": "contentDetails,status,snippet",
+                        "part": "contentDetails,snippet",
                         "id": ",".join(chunk),
                         "key": self.api_key,
                     },
@@ -1137,8 +1138,9 @@ class YouTubeAdapter(SourceClient):
             video_id = snippet.get("resourceId", {}).get("videoId")
             raw_title = snippet.get("title", "")
             channel_title = snippet.get("videoOwnerChannelTitle")
+            video_snippet = video_snippets.get(video_id, {})
 
-            title, artists, confidence = YouTubeMetadataNormalizer.extract_artist_and_title(
+            title, artists, _ = YouTubeMetadataNormalizer.extract_artist_and_title(
                 raw_title, channel_title=channel_title
             )
             artists = [
@@ -1162,8 +1164,10 @@ class YouTubeAdapter(SourceClient):
                     title=title,
                     artists=artists,
                     album=YouTubeMetadataNormalizer.album_from_description(
-                        video_snippets.get(video_id, {}).get("description", ""),
-                        title, artists, video_snippets.get(video_id, {}).get("channelTitle", ""),
+                        video_snippet.get("description", ""),
+                        title,
+                        artists,
+                        video_snippet.get("channelTitle", ""),
                     ),
                     duration_ms=duration_map.get(video_id),
                     isrc=None,
@@ -1218,7 +1222,7 @@ class YouTubeAdapter(SourceClient):
             YouTubeMetadataNormalizer.parse_iso8601_duration(iso_dur) if iso_dur else None
         )
 
-        title, artists, confidence = YouTubeMetadataNormalizer.extract_artist_and_title(
+        title, artists, _ = YouTubeMetadataNormalizer.extract_artist_and_title(
             raw_title, channel_title=channel_title
         )
         artists = [

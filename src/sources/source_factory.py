@@ -4,7 +4,6 @@ import inspect
 import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Type
-from urllib.parse import urlparse
 
 from src.core.models import CanonicalTrack
 from .base import SourceClient
@@ -43,9 +42,10 @@ def _is_provider_wide_failure(exc: Exception) -> bool:
         return status_code in (401, 403, 429)
 
     # fallback when structured metadata is absent
-    msg = str(exc).lower()
-    if "429" in msg or "rate limit" in msg or "too many requests" in msg:
-        return True
+    if isinstance(exc, SourceTemporaryError):
+        msg = str(exc).lower()
+        if "429" in msg or "rate limit" in msg or "too many requests" in msg:
+            return True
 
     return False
 
@@ -193,7 +193,7 @@ class SourceFactory:
         source_types = [cls.detect_source_type(s) for s in sources]
 
         # check for unknown or unsupported providers
-        for idx, (source, stype) in enumerate(zip(sources, source_types)):
+        for source, stype in zip(sources, source_types):
             if stype == "unknown" or stype not in cls._registry:
                 err = UnsupportedSourceError(
                     f"Unsupported source URL or unknown provider: '{source}'"
@@ -215,7 +215,12 @@ class SourceFactory:
             client = cached_clients.get(provider_id)
             if client is None:
                 p_kwargs = cls._resolve_provider_kwargs(provider_id, provider_kwargs, **client_kwargs)
-                client = cls.create_client(provider_id, **p_kwargs)
+                try:
+                    client = cls.create_client(provider_id, **p_kwargs)
+                except Exception as exc:
+                    for s in sources:
+                        report.failed_sources.append((s, exc))
+                    return report
                 if client is None:
                     err = UnsupportedSourceError(f"No client registered for provider '{provider_id}'")
                     for s in sources:
@@ -246,11 +251,20 @@ class SourceFactory:
                 return report
 
         # for mixed providers, process sources individually to preserve authentic order
+        client_errors: Dict[str, Exception] = {}
         for source, stype in valid_sources_with_types:
             client = cached_clients.get(stype)
             if client is None:
+                if stype in client_errors:
+                    report.failed_sources.append((source, client_errors[stype]))
+                    continue
                 p_kwargs = cls._resolve_provider_kwargs(stype, provider_kwargs, **client_kwargs)
-                client = cls.create_client(stype, **p_kwargs)
+                try:
+                    client = cls.create_client(stype, **p_kwargs)
+                except Exception as exc:
+                    client_errors[stype] = exc
+                    report.failed_sources.append((source, exc))
+                    continue
                 if client is None:
                     err = UnsupportedSourceError(f"No client registered for provider '{stype}'")
                     report.failed_sources.append((source, err))

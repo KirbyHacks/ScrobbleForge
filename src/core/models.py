@@ -1,6 +1,6 @@
-"""canonical track representation and legacy model conversion adapters."""
+"""shared source tracks and playback conversion."""
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 if TYPE_CHECKING:
     from src.models import Track
@@ -24,7 +24,7 @@ class CanonicalTrack:
 
     @property
     def primary_artist(self) -> str:
-        """return primary artist preserving original provider ordering, or fallback."""
+        """return the first artist or the unknown-artist label."""
         return self.artists[0] if self.artists else "Unknown Artist"
 
 
@@ -32,9 +32,9 @@ def valid_source_track(track: CanonicalTrack, provider: str) -> bool:
     """check provider output before it reaches the playback queue."""
     if not isinstance(track, CanonicalTrack) or track.provider_id != provider:
         return False
-    if not isinstance(track.title, str) or not isinstance(track.artists, list):
+    if not isinstance(track.title, str) or not track.title.strip() or not isinstance(track.artists, list):
         return False
-    if not all(isinstance(artist, str) for artist in track.artists):
+    if not all(isinstance(artist, str) and artist.strip() for artist in track.artists):
         return False
     if not isinstance(track.external_ids, dict):
         return False
@@ -75,8 +75,7 @@ def to_canonical_track(
             if parts[0].isalnum() and " " not in parts[0]:
                 resolved_source_uri = track.source_name
 
-    # prefer explicit provider info supplied on track or by caller without registry dependency
-    resolved_provider_id = getattr(track, "provider_id", None) or provider_id
+    resolved_provider_id = track.provider_id or provider_id
 
     return CanonicalTrack(
         title=track.title,
@@ -88,8 +87,8 @@ def to_canonical_track(
         provider_id=resolved_provider_id,
         source_uri=resolved_source_uri,
         source_name=track.source_name if track.source_name else None,
-        album_artist=getattr(track, "album_artist", None) or None,
-        track_number=getattr(track, "track_number", None),
+        album_artist=track.album_artist or None,
+        track_number=track.track_number,
     )
 
 

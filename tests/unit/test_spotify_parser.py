@@ -319,6 +319,61 @@ class TestSpotifyEmbedParser(unittest.TestCase):
         self.assertEqual(SpotifyEmbedParser.normalize_duration(0), 180000)
         self.assertEqual(SpotifyEmbedParser.normalize_duration(-500), 180000)
         self.assertEqual(SpotifyEmbedParser.normalize_duration("invalid"), 180000)
+        self.assertEqual(SpotifyEmbedParser.normalize_duration(True), 180000)
+        self.assertEqual(SpotifyEmbedParser.normalize_duration(float("inf")), 180000)
+        self.assertEqual(SpotifyEmbedParser.normalize_duration(float("nan")), 180000)
+
+    def test_extract_spotify_id_from_supported_references(self):
+        identifier = "4cOdK2wGLETKBW3PvgPWqT"
+        cases = [
+            (f"spotify:track:{identifier}", None, identifier),
+            (f"spotify:track:{identifier}?si=abc", None, identifier),
+            (f"https://open.spotify.com/track/{identifier}?si=abc", None, identifier),
+            (f"https://open.spotify.com/intl-es/track/{identifier}", None, identifier),
+            (f"https://open.spotify.com/embed/track/{identifier}", None, identifier),
+            ("spotify:track:", "fallback_id", "fallback_id"),
+            (None, "fallback_id?si=abc", "fallback_id"),
+            ("not a reference", "fallback_id", "fallback_id"),
+            ("", None, None),
+        ]
+        for uri, explicit_id, expected in cases:
+            with self.subTest(uri=uri, explicit_id=explicit_id):
+                self.assertEqual(SpotifyEmbedParser.extract_spotify_id(uri, explicit_id), expected)
+
+    def test_malformed_track_numbers_use_entity_defaults(self):
+        single = SpotifyEmbedParser.parse(json.dumps({
+            "title": "Single",
+            "artists": [{"name": "Artist"}],
+            "trackNumber": "bad",
+        }), entity_type="track")
+        self.assertEqual(single[0].track_number, 1)
+
+        album = SpotifyEmbedParser.parse(json.dumps({
+            "name": "Album",
+            "type": "album",
+            "trackList": [
+                {"title": "One", "artists": [{"name": "Artist"}], "trackNumber": "bad"},
+                {"title": "Two", "artists": [{"name": "Artist"}], "trackNumber": 7},
+            ],
+        }), entity_type="album")
+        self.assertEqual([track.track_number for track in album], [1, 7])
+
+    def test_playlist_skips_non_track_entities(self):
+        entity = {
+            "name": "Mixed",
+            "type": "playlist",
+            "trackList": [
+                {"title": "Episode", "subtitle": "Host", "duration": 180000,
+                 "uri": "spotify:episode:episode123", "entityType": "episode"},
+                {"title": "Song", "subtitle": "Artist", "duration": 200000,
+                 "uri": "spotify:track:song123", "entityType": "track"},
+                {"title": "Legacy Row", "subtitle": "Artist", "duration": 210000},
+            ],
+        }
+        tracks = SpotifyEmbedParser.parse(json.dumps(entity))
+        self.assertEqual([track.title for track in tracks], ["Song", "Legacy Row"])
+        self.assertEqual(tracks[0].spotify_id, "song123")
+        self.assertIsNone(tracks[1].spotify_id)
 
     def test_artist_normalization_variants(self):
         """verify extract_artist handles lists of dicts, lists of strings, dicts, strings, and subtitles."""

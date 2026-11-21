@@ -13,7 +13,7 @@ from src.config import AppConfig, EngineConfig, LastFMConfig, SpotifyConfig, Sys
 from src.core.models import CanonicalTrack, to_canonical_track, to_legacy_track
 from src.engine import ScrobblerEngine
 from src.models import Track
-from src.queue_manager import QueueManager, _compute_source_hash, _track_identifier
+from src.queue_manager import QueueManager, _compute_source_hash
 from src.quota_tracker import QuotaTracker
 from src.sources import (
     SourceAuthError,
@@ -27,10 +27,21 @@ from src.sources import (
 from src.spotify_client import SpotifyClient, SpotifyIngestionError
 
 
-def _build_embed_html(entity: dict) -> str:
+def _build_embed_html(entity: dict, access_token: str = "anonymous-token") -> str:
     """helper building mock spotify embed html payload."""
-    payload = {"props": {"pageProps": {"state": {"data": {"entity": entity}}}}}
+    payload = {"props": {"pageProps": {"state": {
+        "data": {"entity": entity},
+        "settings": {"session": {"accessToken": access_token}},
+    }}}}
     return f'<html><script id="__NEXT_DATA__" type="application/json">{json.dumps(payload)}</script></html>'
+
+
+def _metadata_response(length: int):
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = {"length": length}
+    return resp
 
 
 class TestSourceMigrationMetadataEquivalence(unittest.TestCase):
@@ -69,7 +80,9 @@ class TestSourceMigrationMetadataEquivalence(unittest.TestCase):
         mock_resp.status_code = 200
         mock_resp.text = _build_embed_html(mock_entity)
         mock_resp.raise_for_status.return_value = None
-        mock_get.return_value = mock_resp
+        mock_get.side_effect = lambda url, **kwargs: (
+            _metadata_response(2) if "spclient.wg.spotify.com" in url else mock_resp
+        )
 
         source = "https://open.spotify.com/playlist/37i9dQZF1DXdLEN7aqioXM"
 
@@ -133,6 +146,8 @@ class TestSourceMigrationMetadataEquivalence(unittest.TestCase):
     def test_multi_source_ordering_and_numbering(self, mock_get):
         """verify track ordering across multiple playlist sources is preserved."""
         def mock_fetch(url, **kwargs):
+            if "spclient.wg.spotify.com" in url:
+                return _metadata_response(1)
             resp = MagicMock()
             resp.status_code = 200
             resp.raise_for_status.return_value = None
@@ -277,6 +292,8 @@ class TestSourceMigrationCacheCompatibility(unittest.TestCase):
         sources_ba = [source_b, source_a]
 
         def mock_fetch(url, **kwargs):
+            if "spclient.wg.spotify.com" in url:
+                return _metadata_response(1)
             resp = MagicMock()
             resp.status_code = 200
             resp.raise_for_status.return_value = None
@@ -296,7 +313,7 @@ class TestSourceMigrationCacheCompatibility(unittest.TestCase):
         service = SourceIngestionService(cache_path=self.cache_path)
         with patch("src.spotify_client.requests.get", side_effect=mock_fetch) as mock_get:
             tracks_ab = service.fetch_sources(sources_ab, use_cache_if_available=False)
-            self.assertEqual(mock_get.call_count, 2)
+            self.assertEqual(mock_get.call_count, 4)
             self.assertEqual(tracks_ab[0].title, "Track A1")
             self.assertEqual(tracks_ab[1].title, "Track B1")
 
@@ -413,6 +430,8 @@ class TestSourceMigrationStrictFailuresAndSafeguards(unittest.TestCase):
     def test_strict_policy_rejects_partial_queue(self, mock_get):
         """explicit strict policy rejects a partial result."""
         def mock_call(url, **kwargs):
+            if "spclient.wg.spotify.com" in url:
+                return _metadata_response(1)
             if "good" in url:
                 resp = MagicMock()
                 resp.status_code = 200

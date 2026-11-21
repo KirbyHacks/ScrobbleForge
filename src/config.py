@@ -91,21 +91,26 @@ def _parse_float(
     return parsed
 
 
-def _clean_credential(val: Optional[str]) -> Optional[str]:
-    """filter out empty strings and standard template placeholders."""
+def _clean_credential(val: Optional[str], name: str) -> Optional[str]:
+    """ignore empty values and complete template placeholders."""
     if val is None:
         return None
     s = str(val).strip()
     if not s:
         return None
-    low = s.lower()
-    if "your_" in low or "placeholder" in low:
+    name = name.lower()
+    short_name = name.split("_", 1)[1]
+    if s.lower() in (
+        "placeholder",
+        f"your_{name}", f"your_{short_name}",
+        f"placeholder_{name}", f"placeholder_{short_name}",
+    ):
         return None
     return s
 
 
 def _parse_source_references(raw: Optional[str]) -> List[str]:
-    """parse comma-separated source references, trimming whitespace and preserving entry order and repeated references."""
+    """split source references without removing repeats."""
     if raw is None or not str(raw).strip():
         return []
     items = str(raw).split(",")
@@ -123,7 +128,6 @@ class LastFMConfig:
 
 @dataclass
 class SourceConfig:
-    """provider-independent source configuration."""
     sources: List[str] = field(default_factory=list)
     refresh_interval_hours: float = 12.0
     provider_options: dict = field(default_factory=dict)
@@ -165,20 +169,18 @@ class AppConfig:
     system: SystemConfig = field(default_factory=SystemConfig)
 
     def __post_init__(self):
-        # use the legacy interval only when generic settings are omitted.
         if self.sources is None:
             self.sources = SourceConfig(
                 sources=list(self.spotify.sources),
                 refresh_interval_hours=self.spotify.refresh_interval_hours,
             )
-        # backward compatibility: if legacy caller provided spotify.sources
-        # and omitted generic sources, initialize sources from spotify.sources.
+        # retain legacy sources when the generic list is empty.
         if not self.sources.sources and self.spotify.sources:
             self.sources.sources = list(self.spotify.sources)
 
     @classmethod
     def from_env(cls, env_path: Optional[str] = None) -> "AppConfig":
-        """load and validate configuration from environment variables and optional .env file."""
+        """load environment settings and optional .env values."""
         if env_path:
             load_dotenv(dotenv_path=env_path)
         else:
@@ -189,34 +191,30 @@ class AppConfig:
             else:
                 load_dotenv()
 
-
         data_dir = Path(os.getenv("DATA_DIR", "./data")).resolve()
         system_cfg = SystemConfig(
             data_dir=data_dir,
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
         )
 
-
-        session_key = _clean_credential(os.getenv("LASTFM_SESSION_KEY"))
+        session_key = _clean_credential(os.getenv("LASTFM_SESSION_KEY"), "LASTFM_SESSION_KEY")
         if not session_key:
             session_file = data_dir / "session.key"
             if session_file.is_file():
                 try:
                     content = session_file.read_text(encoding="utf-8").strip()
-                    session_key = _clean_credential(content)
+                    session_key = _clean_credential(content, "LASTFM_SESSION_KEY")
                 except Exception:
                     pass
 
         lastfm_cfg = LastFMConfig(
-            api_key=_clean_credential(os.getenv("LASTFM_API_KEY")),
-            api_secret=_clean_credential(os.getenv("LASTFM_API_SECRET")),
-            username=_clean_credential(os.getenv("LASTFM_USERNAME")),
+            api_key=_clean_credential(os.getenv("LASTFM_API_KEY"), "LASTFM_API_KEY"),
+            api_secret=_clean_credential(os.getenv("LASTFM_API_SECRET"), "LASTFM_API_SECRET"),
+            username=_clean_credential(os.getenv("LASTFM_USERNAME"), "LASTFM_USERNAME"),
             session_key=session_key,
-            password=_clean_credential(os.getenv("LASTFM_PASSWORD")),
+            password=_clean_credential(os.getenv("LASTFM_PASSWORD"), "LASTFM_PASSWORD"),
         )
 
-        # refresh interval precedence:
-        # sources_refresh_interval_hours -> spotify_refresh_interval_hours -> default 12.0
         spotify_refresh_raw = os.getenv("SPOTIFY_REFRESH_INTERVAL_HOURS")
         sources_refresh_raw = os.getenv("SOURCES_REFRESH_INTERVAL_HOURS")
 
@@ -237,7 +235,6 @@ class AppConfig:
         else:
             sources_refresh_hours = spotify_refresh_hours
 
-        # if legacy spotify refresh was omitted but generic was set, sync to spotify config
         if (spotify_refresh_raw is None or not str(spotify_refresh_raw).strip()) and (
             sources_refresh_raw is not None and str(sources_refresh_raw).strip()
         ):
@@ -245,32 +242,24 @@ class AppConfig:
         else:
             spotify_effective_refresh = spotify_refresh_hours
 
-        # source references precedence:
-        # 1. music_sources (generic provider-independent source list)
-        # 2. legacy spotify variables: spotify_track_url -> spotify_playlist_url -> spotify_url
-        raw_generic = os.getenv("MUSIC_SOURCES")
-        if raw_generic is not None and str(raw_generic).strip():
-            sources = _parse_source_references(raw_generic)
-            # generic source list is provider-independent; do not contaminate spotify.sources
+        sources = _parse_source_references(os.getenv("MUSIC_SOURCES"))
+        if sources:
             spotify_sources = []
         else:
-            raw_legacy = (
-                os.getenv("SPOTIFY_TRACK_URL")
-                or os.getenv("SPOTIFY_PLAYLIST_URL")
-                or os.getenv("SPOTIFY_URL", "")
-            )
-            sources = _parse_source_references(raw_legacy)
-            # in legacy mode, sources are specifically spotify sources
+            for name in ("SPOTIFY_TRACK_URL", "SPOTIFY_PLAYLIST_URL", "SPOTIFY_URL"):
+                sources = _parse_source_references(os.getenv(name))
+                if sources:
+                    break
             spotify_sources = list(sources)
 
         spotify_cfg = SpotifyConfig(
             sources=spotify_sources,
-            client_id=_clean_credential(os.getenv("SPOTIFY_CLIENT_ID")),
-            client_secret=_clean_credential(os.getenv("SPOTIFY_CLIENT_SECRET")),
+            client_id=_clean_credential(os.getenv("SPOTIFY_CLIENT_ID"), "SPOTIFY_CLIENT_ID"),
+            client_secret=_clean_credential(os.getenv("SPOTIFY_CLIENT_SECRET"), "SPOTIFY_CLIENT_SECRET"),
             refresh_interval_hours=spotify_effective_refresh,
         )
 
-        youtube_api_key = _clean_credential(os.getenv("YOUTUBE_API_KEY"))
+        youtube_api_key = _clean_credential(os.getenv("YOUTUBE_API_KEY"), "YOUTUBE_API_KEY")
         provider_options = {}
         if youtube_api_key:
             provider_options["youtube"] = {"api_key": youtube_api_key}
@@ -281,7 +270,6 @@ class AppConfig:
             provider_options=provider_options,
             youtube_api_key=youtube_api_key,
         )
-
 
         raw_mode = os.getenv("SCROBBLE_MODE")
         if raw_mode is None or not raw_mode.strip():

@@ -116,6 +116,51 @@ class TestAuthResolution(unittest.TestCase):
                 timeout_seconds=0.05,
             )
 
+    def test_poll_web_auth_retries_http_server_error(self):
+        mock_skg = MagicMock()
+        mock_skg.get_web_auth_session_key_username.side_effect = [
+            pylast.WSError(None, 503, "Connection to the API failed with HTTP code 503"),
+            ("session", "user"),
+        ]
+        stop_event = threading.Event()
+        result = poll_web_auth(
+            skg=mock_skg,
+            auth_url="https://www.last.fm/api/auth/?api_key=test&token=abc",
+            stop_event=stop_event,
+            poll_interval=0.0,
+            timeout_seconds=5.0,
+        )
+        self.assertEqual(result, ("session", "user"))
+        self.assertEqual(mock_skg.get_web_auth_session_key_username.call_count, 2)
+
+    @patch("pylast.LastFMNetwork")
+    def test_client_initialization_with_http_server_error_raises_temporary_error(self, mock_network_cls):
+        mock_network = MagicMock()
+        mock_network.get_authenticated_user.side_effect = pylast.WSError(
+            None, 503, "Connection to the API failed with HTTP code 503"
+        )
+        mock_network_cls.return_value = mock_network
+
+        with self.assertRaises(LastFMTemporaryError):
+            LastFMClient(
+                api_key="valid_key",
+                api_secret="valid_secret",
+                username="test_user",
+                session_key="valid_session_key",
+            )
+
+    @patch("pylast.LastFMNetwork")
+    def test_password_auth_network_error_raises_temporary_error(self, mock_network_cls):
+        mock_network_cls.side_effect = pylast.NetworkError(None, Exception("Connection timed out"))
+
+        with self.assertRaises(LastFMTemporaryError):
+            LastFMClient(
+                api_key="valid_key",
+                api_secret="valid_secret",
+                username="test_user",
+                password="secret",
+            )
+
     @patch("pylast.LastFMNetwork")
     def test_client_initialization_with_username_none_boots_cleanly_and_autodetects(self, mock_network_cls):
         """verify that lastfmclient boots without attributeerror when username=none and auto-detects from session."""

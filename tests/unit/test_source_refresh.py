@@ -205,6 +205,13 @@ def test_item_failure_does_not_block_other_sources_of_same_provider(sources):
     assert calls == ["stub_a:A", "stub_a:C"]
 
 
+def test_item_error_message_with_429_does_not_block_provider(sources):
+    service, calls, outcomes, _, _ = sources
+    outcomes["stub_a:A429"] = SourceError("metadata missing for stub_a:A429")
+    assert titles(service().fetch_sources(["stub_a:A429", "stub_a:B"])) == ["stub_a:B"]
+    assert calls == ["stub_a:A429", "stub_a:B"]
+
+
 def test_auth_failure_is_not_hidden_by_stale_cache(sources):
     service, _, outcomes, _, _ = sources
     first = service()
@@ -245,6 +252,18 @@ def test_corrupt_entry_does_not_invalidate_healthy_source(sources):
     path.write_text(json.dumps(data))
     calls.clear()
     service().fetch_sources(["stub_a:A", "stub_b:B"])
+    assert calls == ["stub_a:A"]
+
+
+def test_blank_track_metadata_in_cache_is_refetched(sources):
+    service, calls, _, _, path = sources
+    service().fetch_sources(["stub_a:A"])
+    data = json.loads(path.read_text())
+    entry = data["entries"][SourceCache.key("stub_a", "stub_a:A")]
+    entry["tracks"][0]["title"] = "   "
+    path.write_text(json.dumps(data))
+    calls.clear()
+    service().fetch_sources(["stub_a:A"])
     assert calls == ["stub_a:A"]
 
 
@@ -313,6 +332,59 @@ def test_legacy_cache_does_not_reuse_a_different_case_sensitive_source(sources):
     with patch.object(SpotifyClient, "fetch_sources", return_value=[Track(title="correct", artist="artist")]) as fetch:
         assert titles(service().fetch_sources(["spotify:playlist:id"])) == ["correct"]
         fetch.assert_called_once()
+
+
+def test_future_dated_legacy_cache_is_refetched(sources):
+    service, _, _, clock, path = sources
+    urls = ["spotify:playlist:Alpha", "spotify:playlist:Beta"]
+    clock[0] = 5000
+    SpotifyClient(cache_path=path).save_cache([Track(title="old", artist="artist")], urls)
+    clock[0] = 1000
+    fresh = [Track(title="fresh", artist="artist")]
+    with patch.object(SpotifyClient, "fetch_sources", autospec=True, return_value=fresh) as fetch:
+        assert titles(service().fetch_sources(urls)) == ["fresh", "fresh"]
+    assert fetch.call_count == 2
+
+
+def test_legacy_cache_with_blank_title_is_refetched(sources):
+    service, _, _, _, path = sources
+    urls = ["spotify:playlist:Alpha", "spotify:playlist:Beta"]
+    SpotifyClient(cache_path=path).save_cache([Track(title="   ", artist="artist")], urls)
+    fresh = [Track(title="fresh", artist="artist")]
+    with patch.object(SpotifyClient, "fetch_sources", autospec=True, return_value=fresh) as fetch:
+        assert titles(service().fetch_sources(urls)) == ["fresh", "fresh"]
+    assert fetch.call_count == 2
+
+
+def test_generic_provider_receives_only_its_configured_options(sources):
+    class StrictSource(SourceClient):
+        provider_id = "strict"
+
+        def __init__(self, token):
+            self.token = token
+
+        @classmethod
+        def supports_url(cls, url):
+            return url.startswith("strict:")
+
+        def fetch_sources(self, urls, use_cache_if_available=True):
+            assert self.token == "configured"
+            return [CanonicalTrack(title=urls[0], artists=["artist"], provider_id="strict")]
+
+        def check_health(self):
+            return True
+
+    SourceFactory.register_provider("strict", StrictSource)
+    service = SourceIngestionService(provider_options={"strict": {"token": "configured"}})
+    assert titles(service.fetch_sources(["strict:A"])) == ["strict:A"]
+    assert service.last_report.sources[0].error is None
+
+
+def test_metadata_enrichment_failure_leaves_track_unchanged():
+    service = SourceIngestionService()
+    track = Track(title="song", artist="artist", provider_id="removed")
+    service.enrich_track_metadata(track)
+    assert (track.title, track.artist, track.album) == ("song", "artist", "")
 
 
 def make_engine(tmp_path, source):
@@ -387,7 +459,9 @@ def test_core_error_classification_is_provider_independent():
 
 @pytest.mark.parametrize("invalid", [None, {"bad": "value"},
     [CanonicalTrack(title="wrong provider", artists=[], provider_id="other")],
-    [CanonicalTrack(title="bad duration", artists=[], provider_id="stub_a", duration_ms="nan")]])
+    [CanonicalTrack(title="bad duration", artists=[], provider_id="stub_a", duration_ms="nan")],
+    [CanonicalTrack(title="   ", artists=["artist"], provider_id="stub_a")],
+    [CanonicalTrack(title="track", artists=["   "], provider_id="stub_a")]])
 def test_invalid_provider_output_does_not_reach_the_queue(sources, monkeypatch, invalid):
     service, _, _, _, _ = sources
     original = StubSource.fetch_sources

@@ -35,5 +35,5 @@ class SourceClient(ABC):
         return None
 
     def load_legacy_cache(self, urls: List[str]):
-        """return an older cache and its source breakdown when supported."""
+        """return (tracks, tracks_by_source, saved_at) from the pre-split cache."""
         return None

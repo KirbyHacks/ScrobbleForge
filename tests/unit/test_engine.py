@@ -17,6 +17,7 @@ from tests.unit._dependency_guard import ensure_dependencies_mocked
 
 ensure_dependencies_mocked()
 
+import pylast
 import requests
 from src.models import Track
 from src.quota_tracker import QuotaTracker
@@ -525,6 +526,7 @@ class TestScrobblerEngine(unittest.TestCase):
         self.assertTrue(is_transient_error(SpotifyIngestionError("network issue")))
         self.assertTrue(is_transient_error(ConnectionError("socket dropped")))
         self.assertTrue(is_transient_error(TimeoutError("timed out")))
+        self.assertTrue(is_transient_error(pylast.WSError(None, 503, "Connection to the API failed with HTTP code 503")))
 
         # deterministic bugs are not transient
         self.assertFalse(is_transient_error(KeyError("missing_field")))
@@ -638,6 +640,30 @@ class TestScrobblerEngine(unittest.TestCase):
         with self.assertRaises(LastFMTemporaryError) as ctx:
             client.scrobble(track, timestamp=1700000000)
         self.assertIn("missing <scrobbles> tag", str(ctx.exception))
+
+    @patch("src.lastfm_client.pylast._Request")
+    def test_lastfm_client_scrobble_treats_http_server_error_as_temporary(self, mock_request_cls):
+        """http 5xx from pylast is a transient outage, not a fatal bug."""
+        mock_request_cls.return_value.execute.side_effect = pylast.WSError(
+            None, 503, "Connection to the API failed with HTTP code 503"
+        )
+        client = LastFMClient.__new__(LastFMClient)
+        client.network = MagicMock()
+        with self.assertRaises(LastFMTemporaryError):
+            client.scrobble(Track(title="Track", artist="Artist"), timestamp=1700000000)
+
+    @patch("src.lastfm_client.pylast._Request")
+    def test_lastfm_client_scrobble_maps_auth_codes_to_auth_error(self, mock_request_cls):
+        """auth codes 4, 9, and 10 must stop cleanly instead of looking like bugs."""
+        for status in ("4", "9", "10"):
+            with self.subTest(status=status):
+                mock_request_cls.return_value.execute.side_effect = pylast.WSError(
+                    None, status, "Authentication failed"
+                )
+                client = LastFMClient.__new__(LastFMClient)
+                client.network = MagicMock()
+                with self.assertRaises(LastFMAuthError):
+                    client.scrobble(Track(title="Track", artist="Artist"), timestamp=1700000000)
 
     def test_fatal_auth_error_exits_with_status_1(self):
         """fatal authentication error halts process with exit code 1."""

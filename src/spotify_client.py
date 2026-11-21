@@ -3,14 +3,15 @@ import binascii
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 import requests
 from .models import Track
-from .core.source_errors import SourceTemporaryError
+from .core.source_errors import SourceError, SourceTemporaryError
 from .core.local_tracks import load_local_fallback_tracks
 
 logger = logging.getLogger("scrobbler.spotify")
@@ -26,8 +27,10 @@ _METADATA_USER_AGENT = (
     "AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1"
 )
 
+_PLAYLIST_METADATA_URL = "https://spclient.wg.spotify.com/playlist/v2/playlist/{playlist_id}?format=json"
+
 def parse_spotify_reference(raw: str) -> Optional[Tuple[str, str]]:
-    """resolve supported spotify urls and uris using the same rules."""
+    """return (kind, id) for a spotify url or uri."""
     if not isinstance(raw, str):
         return None
     raw = raw.strip()
@@ -55,27 +58,25 @@ def parse_spotify_reference(raw: str) -> Optional[Tuple[str, str]]:
 
 
 def extract_primary_artist(raw_subtitle: str) -> str:
-    """extract primary artist, handling spotify comma + non-breaking space delimiters."""
+    """return the first artist from a spotify subtitle."""
     if not raw_subtitle or not raw_subtitle.strip():
         return "Unknown Artist"
 
     text = raw_subtitle.strip()
-    for sep in (",\xa0", ",\u00a0"):
-        if sep in text:
-            parts = text.split(sep, 1)
-            if parts[0].strip():
-                return parts[0].strip()
+    if ",\xa0" in text:
+        primary = text.split(",\xa0", 1)[0].strip()
+        if primary:
+            return primary
 
     return text.replace("\xa0", " ").strip()
 
 
 class SpotifyIngestionError(SourceTemporaryError):
-    """raised when track resolution fails."""
     pass
 
 
 class SpotifyEmbedParser:
-    """stateless parser for extracting tracks from spotify public embed html/json payloads."""
+    """parse spotify public embed payloads."""
 
     @staticmethod
     def extract_artist(
@@ -83,7 +84,7 @@ class SpotifyEmbedParser:
         subtitle: str = "",
         fallback: str = "Unknown Artist",
     ) -> str:
-        """extract and normalize primary artist from artists array, dict, string, or subtitle."""
+        """return the first artist across embed shapes."""
         if raw_artists:
             if isinstance(raw_artists, list) and len(raw_artists) > 0:
                 first = raw_artists[0]
@@ -109,31 +110,43 @@ class SpotifyEmbedParser:
 
     @staticmethod
     def normalize_duration(val: Any, default: int = 180000) -> int:
-        """normalize duration in milliseconds with fallback for missing or non-positive values."""
-        if val is None:
+        """return a positive duration in milliseconds."""
+        if val is None or isinstance(val, bool):
             return default
         try:
             val_int = int(val)
-            return val_int if val_int > 0 else default
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             return default
+        return val_int if val_int > 0 else default
+
+    @staticmethod
+    def normalize_track_number(val: Any, default: Optional[int] = None) -> Optional[int]:
+        """return a positive track number or the fallback."""
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            number = int(val)
+        except (ValueError, TypeError, OverflowError):
+            return default
+        return number if number > 0 else default
 
     @staticmethod
     def extract_spotify_id(uri: Optional[str] = None, explicit_id: Optional[str] = None) -> Optional[str]:
-        """extract spotify id from uri or explicit id."""
-        if uri and ":" in uri:
-            return uri.split(":")[-1]
-        if uri and "/" in uri:
-            return uri.split("/")[-1].split("?")[0]
-        if explicit_id:
-            return explicit_id.split("?")[0].strip()
-        if uri:
-            return uri.split("?")[0].strip()
+        """return the id from a spotify uri, url, or explicit id."""
+        for candidate in (uri, explicit_id):
+            if not isinstance(candidate, str):
+                continue
+            reference = parse_spotify_reference(candidate)
+            if reference is not None:
+                return reference[1]
+            identifier = candidate.split("?", 1)[0].strip()
+            if re.fullmatch(r"[A-Za-z0-9_-]+", identifier):
+                return identifier
         return None
 
     @classmethod
     def _extract_json(cls, content: str) -> dict:
-        """extract next.js payload json from html markup or raw json string."""
+        """return the next.js payload from html or raw json."""
         if not content or not content.strip():
             raise SpotifyIngestionError("No metadata found on Spotify embed page (empty content)")
 
@@ -144,7 +157,6 @@ class SpotifyEmbedParser:
             except Exception:
                 pass
 
-        # find next.js script tag in page html
         match = re.search(
             r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>',
             trimmed,
@@ -166,11 +178,10 @@ class SpotifyEmbedParser:
 
     @classmethod
     def _extract_entity(cls, payload: dict) -> dict:
-        """navigate next.js data paths to locate the spotify entity."""
+        """find the entity in known next.js payload paths."""
         if not isinstance(payload, dict):
             return {}
 
-        # standard next.js hydration path: props.pageprops.state.data.entity
         entity = (
             payload.get("props", {})
             .get("pageProps", {})
@@ -206,7 +217,7 @@ class SpotifyEmbedParser:
 
     @classmethod
     def _infer_entity_type(cls, entity: dict) -> str:
-        """infer entity type ('track', 'album', 'playlist') from entity metadata."""
+        """infer the entity kind when it is missing."""
         etype = (entity.get("type") or "").lower().strip()
         if etype in ("track", "album", "playlist"):
             return etype
@@ -232,7 +243,7 @@ class SpotifyEmbedParser:
 
     @classmethod
     def _extract_raw_tracks(cls, entity: dict) -> list:
-        """extract track items list from embed entity or nested structures."""
+        """return the entity track list."""
         if "trackList" in entity and isinstance(entity["trackList"], list):
             return entity["trackList"]
 
@@ -250,9 +261,23 @@ class SpotifyEmbedParser:
 
         raise SpotifyIngestionError("Spotify source is missing its track list")
 
+    @staticmethod
+    def _is_track_item(item: dict) -> bool:
+        """reject explicit non-track playlist entities."""
+        entity_type = item.get("entityType")
+        if isinstance(entity_type, str) and entity_type.strip().lower() in (
+            "episode", "show", "ad", "audiobook"
+        ):
+            return False
+        uri = item.get("uri")
+        if isinstance(uri, str):
+            lowered = uri.lower()
+            if lowered.startswith(("spotify:episode:", "spotify:show:", "spotify:ad:")):
+                return False
+        return True
+
     @classmethod
     def _parse_track(cls, entity: dict, default_id: Optional[str] = None) -> List[Track]:
-        """parse single track entity into a track list."""
         title = (entity.get("title") or entity.get("name") or "Unknown Track").strip()
         primary_artist = cls.extract_artist(entity.get("artists"), entity.get("subtitle", ""))
 
@@ -271,7 +296,9 @@ class SpotifyEmbedParser:
 
         duration_ms = cls.normalize_duration(entity.get("duration") or entity.get("duration_ms"))
         spotify_id = cls.extract_spotify_id(entity.get("uri"), default_id or entity.get("id"))
-        track_number = int(entity.get("track_number") or entity.get("trackNumber") or 1)
+        track_number = cls.normalize_track_number(
+            entity.get("track_number") or entity.get("trackNumber"), default=1
+        )
 
         track = Track(
             title=title,
@@ -288,7 +315,6 @@ class SpotifyEmbedParser:
 
     @classmethod
     def _parse_album(cls, entity: dict, default_id: Optional[str] = None) -> List[Track]:
-        """parse album entity and track list into a track list."""
         album_name = (entity.get("name") or entity.get("title") or f"Album ({default_id or 'unknown'})").strip()
         album_artist = cls.extract_artist(entity.get("artists"), entity.get("subtitle", ""), fallback="")
 
@@ -299,6 +325,8 @@ class SpotifyEmbedParser:
                 item = item["track"]
             if not isinstance(item, dict):
                 continue
+            if not cls._is_track_item(item):
+                continue
 
             title = (item.get("title") or item.get("name") or "").strip()
             if not title:
@@ -308,7 +336,9 @@ class SpotifyEmbedParser:
             item_album_artist = item.get("album_artist") or item.get("albumArtist") or album_artist or primary_artist
             duration_ms = cls.normalize_duration(item.get("duration") or item.get("duration_ms"))
             spotify_id = cls.extract_spotify_id(item.get("uri"), item.get("id"))
-            track_number = int(item.get("track_number") or item.get("trackNumber") or idx)
+            track_number = cls.normalize_track_number(
+                item.get("track_number") or item.get("trackNumber"), default=idx
+            )
 
             tracks.append(Track(
                 title=title,
@@ -326,15 +356,16 @@ class SpotifyEmbedParser:
 
     @classmethod
     def _parse_playlist(cls, entity: dict, default_id: Optional[str] = None) -> List[Track]:
-        """parse playlist entity and track list into a track list."""
         playlist_name = (entity.get("name") or entity.get("title") or f"Playlist ({default_id or 'unknown'})").strip()
         raw_tracks = cls._extract_raw_tracks(entity)
 
         tracks: List[Track] = []
-        for idx, item in enumerate(raw_tracks, start=1):
+        for item in raw_tracks:
             if isinstance(item, dict) and "track" in item and isinstance(item["track"], dict):
                 item = item["track"]
             if not isinstance(item, dict):
+                continue
+            if not cls._is_track_item(item):
                 continue
 
             title = (item.get("title") or item.get("name") or "").strip()
@@ -356,13 +387,9 @@ class SpotifyEmbedParser:
             album_artist = album_artist or primary_artist
             duration_ms = cls.normalize_duration(item.get("duration") or item.get("duration_ms"))
             spotify_id = cls.extract_spotify_id(item.get("uri"), item.get("id"))
-            raw_number = item.get("track_number") or item.get("trackNumber")
-            try:
-                track_number = int(raw_number) if raw_number is not None else None
-                if isinstance(raw_number, bool) or (track_number is not None and track_number <= 0):
-                    track_number = None
-            except (ValueError, TypeError, OverflowError):
-                track_number = None
+            track_number = cls.normalize_track_number(
+                item.get("track_number") or item.get("trackNumber")
+            )
 
             tracks.append(Track(
                 title=title,
@@ -385,7 +412,7 @@ class SpotifyEmbedParser:
         entity_type: Optional[str] = None,
         default_id: Optional[str] = None,
     ) -> List[Track]:
-        """parse raw html or json string from spotify embed into standardized track models."""
+        """return tracks from a spotify embed payload."""
         payload = cls._extract_json(content)
         entity = cls._extract_entity(payload)
 
@@ -405,14 +432,26 @@ class SpotifyEmbedParser:
 
 
 def compute_sources_hash(sources: List[str]) -> str:
-    """compute deterministic sha-256 hash of normalized source urls."""
+    """return a stable hash of normalized source urls."""
     normalized = sorted([s.strip().lower() for s in sources if s.strip()])
     serialized = json.dumps(normalized)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 class SpotifyClient:
-    """resolve spotify playlists, albums, and tracks into standardized track models."""
+    """resolve spotify sources through public embeds and a batch cache."""
+
+    cache_schema_version: int = 1
+
+    @staticmethod
+    def _valid_cache_timestamp(saved_at: Any, now: int) -> bool:
+        """return true for a finite timestamp no later than now."""
+        if isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)):
+            return False
+        try:
+            return math.isfinite(saved_at) and 0 <= saved_at <= now
+        except OverflowError:
+            return False
 
     def __init__(
         self,
@@ -531,10 +570,17 @@ class SpotifyClient:
             with open(self.cache_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
 
+            if not isinstance(data, dict) or data.get("cache_schema_version") != self.cache_schema_version:
+                logger.info("[CACHE INVALID] cache schema changed -> invalidating track cache")
+                return []
+
             # check cache age before changing the source order.
             ttl = max_age_seconds if max_age_seconds is not None else self.ttl_seconds
             saved_at = data.get("saved_at", 0)
             now = int(time.time())
+            if not self._valid_cache_timestamp(saved_at, now):
+                logger.info("[CACHE INVALID] invalid cache timestamp -> invalidating track cache")
+                return []
             if (now - saved_at) >= ttl:
                 logger.info(
                     f"[CACHE EXPIRED] cache age ({(now - saved_at)/3600:.1f}h) exceeded TTL ({ttl/3600:.1f}h) -> re-fetching"
@@ -548,8 +594,14 @@ class SpotifyClient:
                     logger.info("[CACHE INVALID] source URLs changed -> invalidating track cache")
                     return []
 
-                norm_req = [s.strip().lower() for s in sources if s.strip()]
-                norm_cached = [s.strip().lower() for s in data.get("sources", []) if s.strip()]
+                requested = [s.strip() for s in sources if s.strip()]
+                cached = [s.strip() for s in data.get("sources", []) if s.strip()]
+                if set(requested) != set(cached):
+                    logger.info("[CACHE INVALID] source ids changed -> invalidating track cache")
+                    return []
+
+                norm_req = [s.lower() for s in requested]
+                norm_cached = [s.lower() for s in cached]
                 # if source order differs from how cache was saved, reconstruct from source_tracks
                 if norm_req != norm_cached:
                     cached_source_tracks = data.get("source_tracks")
@@ -595,8 +647,16 @@ class SpotifyClient:
                     existing_sources = existing.get("sources", [])
                     existing_saved_at = existing.get("saved_at", 0)
                     now = int(time.time())
+                    existing_set = {s.strip() for s in existing_sources if isinstance(s, str) and s.strip()}
+                    new_set = {s.strip() for s in sources if s.strip()}
                     # do not overwrite a valid multi-source batch cache with a smaller subset fetch
-                    if len(existing_sources) > len(sources) and (now - existing_saved_at) < self.ttl_seconds:
+                    if (
+                        existing.get("cache_schema_version") == self.cache_schema_version
+                        and len(existing_sources) > len(sources)
+                        and existing_set > new_set
+                        and self._valid_cache_timestamp(existing_saved_at, now)
+                        and (now - existing_saved_at) < self.ttl_seconds
+                    ):
                         logger.debug("Preserving existing batch cache; refusing overwrite by smaller source list.")
                         return
                 except Exception:
@@ -605,6 +665,7 @@ class SpotifyClient:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "saved_at": int(time.time()),
+                "cache_schema_version": self.cache_schema_version,
                 "sources": sources,
                 "sources_hash": compute_sources_hash(sources),
                 "tracks": [t.to_dict() for t in tracks],
@@ -632,8 +693,41 @@ class SpotifyClient:
                     pass
             logger.warning(f"Could not save track cache: {e}")
 
+    def _verify_playlist_completeness(self, payload: Any, playlist_id: str, embed_count: int) -> None:
+        """compare the embed entry count with spotify's reported playlist length."""
+        node: Any = payload
+        for key in ("props", "pageProps", "state", "settings", "session"):
+            node = node.get(key) if isinstance(node, dict) else None
+        token = node.get("accessToken") if isinstance(node, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise SpotifyIngestionError("Spotify embed is missing its playlist metadata token")
+        token = token.strip()
+
+        response = requests.get(
+            _PLAYLIST_METADATA_URL.format(playlist_id=playlist_id),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "User-Agent": _USER_AGENT,
+                "Accept": "application/json",
+            },
+            timeout=15,
+        )
+        response.raise_for_status()
+        try:
+            metadata = response.json()
+        except ValueError as exc:
+            raise SpotifyIngestionError("Spotify playlist metadata is not valid JSON") from exc
+        reported = metadata.get("length") if isinstance(metadata, dict) else None
+        if isinstance(reported, bool) or not isinstance(reported, int) or reported < 0:
+            raise SpotifyIngestionError("Spotify playlist metadata is missing a valid length")
+        if reported != embed_count:
+            raise SourceError(
+                f"Spotify playlist {playlist_id} reports {reported} entries but the embed "
+                f"returned {embed_count}; refusing an incomplete playlist."
+            )
+
     def fetch_embed_tracks(self, item_type: str, item_id: str) -> List[Track]:
-        """extract tracks and exact durations from spotify public embed page."""
+        """return tracks from the public embed page."""
         url = f"https://open.spotify.com/embed/{item_type}/{item_id}"
         headers = {"User-Agent": _USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
 
@@ -657,6 +751,15 @@ class SpotifyClient:
         if response is None:
             raise SpotifyIngestionError(f"Failed to access Spotify embed ({url}): {last_error}") from last_error
 
+        if item_type == "playlist":
+            payload = SpotifyEmbedParser._extract_json(response.text)
+            entity = SpotifyEmbedParser._extract_entity(payload)
+            if not entity:
+                raise SpotifyIngestionError("Spotify response is missing its source entity")
+            raw_count = len(SpotifyEmbedParser._extract_raw_tracks(entity))
+            self._verify_playlist_completeness(payload, item_id, raw_count)
+            return SpotifyEmbedParser._parse_playlist(entity, default_id=item_id)
+
         return SpotifyEmbedParser.parse(
             response.text,
             entity_type=item_type,
@@ -664,7 +767,7 @@ class SpotifyClient:
         )
 
     def fetch_sources(self, sources: List[str], use_cache_if_available: bool = True) -> List[Track]:
-        """resolve tracks from all configured sources with cache fallback."""
+        """return source tracks in order, with cache fallback."""
         if use_cache_if_available:
             cached = self.load_cache(sources=sources)
             if cached:
@@ -681,14 +784,16 @@ class SpotifyClient:
                 item_type, item_id = self.parse_spotify_uri(source)
                 tracks = self.fetch_embed_tracks(item_type, item_id)
                 all_tracks.extend(tracks)
-                source_tracks[source.strip().lower()] = tracks
+                source_tracks[source.lower()] = tracks
 
-            if all_tracks:
+            if source_tracks:
                 self.save_cache(all_tracks, sources, source_tracks=source_tracks)
                 return all_tracks
 
         except Exception as e:
             logger.error(f"Error fetching tracks: {e}")
+            if isinstance(e, SourceError) and not isinstance(e, SourceTemporaryError):
+                raise
             cached = self.load_cache(sources=sources, max_age_seconds=float("inf"))
             if cached:
                 logger.info("Using cached tracks after fetch failure.")

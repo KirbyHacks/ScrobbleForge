@@ -2,7 +2,7 @@
 
 Current version: **v1.1.3**.
 
-A resilient, background-oriented Last.fm scrobbler designed for continuous, unattended execution. Ingests full Spotify playlists, complete albums, single tracks, as well as public YouTube and YouTube Music playlists and tracks without requiring Premium or developer credentials, featuring realistic playback simulation, non-overlapping historical timeline synthesis, and configurable rolling 24-hour rate limiting.
+ScrobbleForge sends tracks to Last.fm from Spotify, YouTube, YouTube Music and local lists. It runs unattended with real-time playback simulation, historical scrobble submission and a rolling 24-hour quota stored in SQLite. Public Spotify sources do not require Premium or developer credentials.
 
 ---
 
@@ -33,6 +33,8 @@ ScrobbleForge replaces subjective claims with explicit, software-controlled mech
 - **Delivery Semantics**: Scrobble delivery operates under at-least-once semantics during ambiguous network timeouts. If Last.fm accepts a submission but the network response drops, the engine will retry upon reconnect, which may occasionally produce duplicate scrobbles for that track.
 
 Once Last.fm confirms a submission, a local database failure retries only the remaining bookkeeping while the process stays running. If Last.fm reports its daily account limit, the pending track stays in place and retries after an hour with the same timestamp. This also covers scrobbles submitted outside ScrobbleForge that the local quota ledger cannot see.
+
+Last.fm HTTP 5xx responses count as temporary failures, not bad credentials. Authentication errors still stop the engine.
 
 ---
 
@@ -153,6 +155,10 @@ docker compose logs -f
 
 Settings can be specified in `.env` or passed directly as Docker environment variables.
 
+The configuration loader ignores complete credential placeholders, such as `your_lastfm_api_key`. It keeps real values containing `your_` or `placeholder`. The YouTube adapter trims whitespace but does not reject keys based on their text.
+
+Source precedence uses parsed, nonempty lists. Blank or separator-only values fall through to the next source variable.
+
 | Variable | Default | Description |
 |---|---|---|
 | `LASTFM_API_KEY` | *(required)* | Last.fm API Key (from [last.fm/api/account/create](https://www.last.fm/api/account/create)) |
@@ -189,7 +195,9 @@ ScrobbleForge ingests music metadata through provider-agnostic source clients th
   - `https://open.spotify.com/album/<id>`
   - `https://open.spotify.com/track/<id>`
   - URIs: `spotify:playlist:<id>`, `spotify:album:<id>`, `spotify:track:<id>`
-- **Authentication**: Zero credentials required for public embeds. Optional `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` for developer app access.
+- **Authentication**: Public embeds require no Spotify credentials. The current importer uses public embeds, not authenticated Spotify Web API access.
+
+Spotify playlist imports compare the embed's entry count with the playlist's reported total before caching. A count mismatch fails explicitly instead of queuing a partial list, regardless of playlist size. The check uses the anonymous token returned in the embed and adds one metadata request per playlist refresh. The loader skips that request on cache hits. The Spotify importer skips podcast episodes.
 
 ### 2. YouTube & YouTube Music (`youtube`)
 - **Supported URL Types**:
@@ -207,8 +215,12 @@ ScrobbleForge ingests music metadata through provider-agnostic source clients th
   - Ambiguous videos where music artist cannot be determined with adequate confidence are omitted rather than fabricating metadata.
   - Channels (`/@channel/videos`) and YouTube Shorts (`/shorts/...`) are out of initial scope.
 - **Missing Metadata**: The provider preserves unknown album, album artist, track number, and duration as unknown. The legacy playback engine uses a 180-second pacing estimate when duration is missing; this is not a recovered duration. Source ingestion preserves known album artist and track numbers rather than substituting queue positions.
-- **Cache Upgrade**: v1.1.3 uses YouTube cache version 5 and Spotify source cache version 2. Older source entries are refreshed to apply the corrected metadata rules. A forced refresh also updates the disk cache.
+- **Cache Upgrade**: YouTube uses metadata cache version 6 and Spotify uses source cache version 4. The loader refreshes older entries to apply the current metadata and completeness checks. A forced refresh also updates the disk cache.
 - **Access Limits**: Public references are supported; access remains subject to upstream availability. The default YouTubei integration uses unofficial endpoints and may need updates when their responses change. Supplying `YOUTUBE_API_KEY` selects Data API v3 rather than an automatic fallback after a YouTubei error.
+
+The YouTube adapter follows continuation tokens until the source ends. Repeated tokens and incomplete pagination responses fail explicitly. Python callers can set `max_pages` on `YouTubeAdapter` to impose a page budget. There is no default page-count cutoff.
+
+Non-positive YouTube durations remain unknown. A temporary player failure raises a source error instead of caching oEmbed-only metadata.
 
 ---
 
@@ -220,9 +232,13 @@ Automatic refresh checks each source's age. A successful refresh replaces only t
 
 Startup can continue with healthy sources when another source fails. Failures are logged and included in the source report. Authentication failures and invalid sources do not use stale tracks. If every source fails and no usable cached tracks remain, startup still stops.
 
-Older Spotify caches with a source breakdown are migrated with their original fetch times. An older batch without that breakdown stays whole until all its sources refresh successfully; its tracks are not assigned to guessed sources. Existing YouTube caches are fetched again once into the shared format. A successful empty source replaces its previous tracks.
+The loader refuses unverified Spotify caches, including for stale fallback, and fetches them again. Verified batches with per-source entries can migrate with their original fetch times. Batches without that breakdown do not receive guessed source ownership. Successful empty sources replace their previous tracks.
+
+The source service refetches malformed or future-dated legacy caches. It rejects blank titles and blank entries in artist lists before caching tracks.
 
 The engine uses a generic source contract. Python callers can use `SourceIngestionService.fetch_sources_with_report(sources)`, `refresh_sources(sources, force=True)`, and `get_status()` to inspect outcomes or refresh sources. `ScrobblerEngine.get_status()` reports playback and quota state; `refresh_sources()` updates the queue only between tracks. Engine refresh calls belong on the thread running the playback loop. These methods provide the base for future management interfaces.
+
+Custom providers receive only their configured provider options. Constructor failures stay in the source report without stopping healthy providers. Optional metadata lookup failures do not stop playback.
 
 ## Standalone Execution (Without Docker)
 
@@ -250,6 +266,8 @@ When no configured source returns tracks and source ingestion has not raised an 
 - `tracks.txt`: Line-delimited entries in `Artist - Title` format.
 - `tracks.csv`: Exportify or TuneMyMusic CSV exports with standard track headers.
 - `tracks.json`: JSON list containing objects with `title`, `artist`, and `duration_ms`.
+
+The local loader accepts a UTF-8 BOM. It skips rows with blank titles or artists, invalid field types, negative durations, or invalid track numbers, and keeps valid rows. A missing or null JSON duration uses the 180-second playback estimate.
 
 ---
 

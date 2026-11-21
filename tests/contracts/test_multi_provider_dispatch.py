@@ -11,7 +11,7 @@ import requests
 from src.config import AppConfig, SourceConfig, SpotifyConfig
 from src.core.models import CanonicalTrack, to_canonical_track, to_legacy_track
 from src.models import Track
-from src.queue_manager import QueueManager, _compute_source_hash, _track_identifier
+from src.queue_manager import QueueManager, _compute_source_hash
 from src.quota_tracker import QuotaTracker
 from src.sources.base import SourceClient
 from src.sources.exceptions import (
@@ -192,7 +192,7 @@ class TestSourceIdentityAndQueueCompatibility:
         legacy = to_legacy_track(canonical)
 
         assert legacy.spotify_id == "5W3cjX2J3tjhG8theqdaAZ"
-        assert _track_identifier(legacy) == "spotify:5W3cjX2J3tjhG8theqdaAZ"
+        assert legacy.queue_identity == "spotify:5W3cjX2J3tjhG8theqdaAZ"
 
     def test_scenario_2_fake_provider_track_with_own_provider_id(self):
         """scenario 2: fake provider track retains provider identity and does not fabricate a spotify id."""
@@ -209,7 +209,7 @@ class TestSourceIdentityAndQueueCompatibility:
         legacy = to_legacy_track(canonical)
 
         assert legacy.spotify_id is None
-        ident = _track_identifier(legacy)
+        ident = legacy.queue_identity
         assert not ident.startswith("spotify:")
         assert "Fixture Band::Fixture Anthem" in ident
 
@@ -237,8 +237,8 @@ class TestSourceIdentityAndQueueCompatibility:
         leg_spotify = to_legacy_track(spotify_can)
         leg_fixture = to_legacy_track(fixture_can)
 
-        ident_spotify = _track_identifier(leg_spotify)
-        ident_fixture = _track_identifier(leg_fixture)
+        ident_spotify = leg_spotify.queue_identity
+        ident_fixture = leg_fixture.queue_identity
 
         assert ident_spotify == "spotify:same_local_id_100"
         assert ident_fixture != ident_spotify
@@ -263,7 +263,7 @@ class TestSourceIdentityAndQueueCompatibility:
             spotify_id=None,
         )
 
-        assert _track_identifier(track_a) != _track_identifier(track_b)
+        assert track_a.queue_identity != track_b.queue_identity
 
     def test_scenario_5_two_occurrences_of_same_track_in_sources(self, tmp_path):
         """scenario 5: repeated occurrences of identical track preserve queue position without collapsing."""
@@ -291,7 +291,7 @@ class TestSourceIdentityAndQueueCompatibility:
             provider_id="fixture_music",
         )
         legacy = to_legacy_track(canonical)
-        ident = _track_identifier(legacy)
+        ident = legacy.queue_identity
 
         assert isinstance(ident, str)
         assert len(ident) > 0
@@ -498,8 +498,8 @@ class TestCrossProviderTrackIdentityRegressions:
             provider_id="other_service",
         )
 
-        ident_fixture = _track_identifier(track_fixture)
-        ident_other = _track_identifier(track_other)
+        ident_fixture = track_fixture.queue_identity
+        ident_other = track_other.queue_identity
 
         assert ident_fixture.startswith("fixture_music::")
         assert ident_other.startswith("other_service::")

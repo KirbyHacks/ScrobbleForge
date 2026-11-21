@@ -1,4 +1,5 @@
 """unit tests for spotifyadapter and canonical transformation."""
+import tempfile
 from pathlib import Path
 import sys
 import unittest
@@ -21,6 +22,8 @@ from src.sources.exceptions import (
     SourceTemporaryError,
     UnsupportedSourceError,
 )
+from src.sources.cache import SourceCache
+from src.sources.service import SourceIngestionService
 from src.sources.spotify_adapter import SpotifyAdapter
 from src.spotify_client import SpotifyClient, SpotifyIngestionError
 
@@ -123,6 +126,16 @@ class TestSpotifyAdapter(unittest.TestCase):
         self.assertEqual(canonical.external_ids, {})
         self.assertIsNone(canonical.source_uri)
 
+    def test_map_to_canonical_subtitle_keeps_primary_artist(self):
+        canonical = self.adapter.map_to_canonical({
+            "title": "Under Pressure",
+            "subtitle": "Queen,\xa0David Bowie",
+            "album": {"name": "Hot Space", "subtitle": "Queen,\xa0David Bowie"},
+        })
+        self.assertEqual(canonical.artists, ["Queen"])
+        self.assertEqual(canonical.primary_artist, "Queen")
+        self.assertEqual(canonical.album_artist, "Queen")
+
     def test_fetch_sources_preserves_track_ordering(self):
         track1 = Track(title="Song A", artist="Artist A", spotify_id="id_a")
         track2 = Track(title="Song B", artist="Artist B", spotify_id="id_b")
@@ -154,6 +167,32 @@ class TestSpotifyAdapter(unittest.TestCase):
 
         result = self.adapter.fetch_sources(urls)
         self.assertEqual(result, [])
+
+    def test_old_spotify_cache_version_is_refetched(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_path = Path(tmp_dir) / "tracks_cache.json"
+            source = "spotify:playlist:" + "A" * 22
+            old = CanonicalTrack(
+                title="Old", artists=["Artist"], provider_id="spotify",
+                source_uri=source, duration_ms=180000,
+            )
+            SourceCache(cache_path).write("spotify", source, SpotifyAdapter.cache_schema_version - 1, [old], 1000.0)
+
+            client = SpotifyClient()
+            with patch.object(
+                client, "fetch_sources",
+                return_value=[Track(title="New", artist="Artist", spotify_id="B" * 22)],
+            ) as fetch:
+                service = SourceIngestionService(cache_path=cache_path, spotify_client=client)
+                tracks = service.fetch_sources([source])
+
+            self.assertEqual([track.title for track in tracks], ["New"])
+            fetch.assert_called_once()
+            cached = SourceCache(cache_path).read(
+                "spotify", source, SpotifyAdapter.cache_schema_version
+            )
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached[0][0].title, "New")
 
     def test_fetch_sources_unsupported_url_raises_error(self):
         with self.assertRaises(UnsupportedSourceError):

@@ -190,6 +190,30 @@ class TestConfigValidation(unittest.TestCase):
         self.assertIsNone(cfg.spotify.client_secret)
 
     @patch("src.config.load_dotenv")
+    def test_real_credentials_containing_template_words_are_preserved(self, mock_dotenv):
+        credentials = {
+            "LASTFM_API_KEY": "real_your_api_key",
+            "LASTFM_API_SECRET": "real_placeholder_secret",
+            "LASTFM_USERNAME": "your_music_fan",
+            "LASTFM_SESSION_KEY": "real_your_session_key",
+            "LASTFM_PASSWORD": "my_placeholder_password",
+            "SPOTIFY_CLIENT_ID": "real_your_client_id",
+            "SPOTIFY_CLIENT_SECRET": "real_placeholder_client_secret",
+            "YOUTUBE_API_KEY": "real_your_youtube_key",
+        }
+        with patch.dict(os.environ, credentials, clear=True):
+            cfg = AppConfig.from_env()
+
+        self.assertEqual(cfg.lastfm.api_key, credentials["LASTFM_API_KEY"])
+        self.assertEqual(cfg.lastfm.api_secret, credentials["LASTFM_API_SECRET"])
+        self.assertEqual(cfg.lastfm.username, credentials["LASTFM_USERNAME"])
+        self.assertEqual(cfg.lastfm.session_key, credentials["LASTFM_SESSION_KEY"])
+        self.assertEqual(cfg.lastfm.password, credentials["LASTFM_PASSWORD"])
+        self.assertEqual(cfg.spotify.client_id, credentials["SPOTIFY_CLIENT_ID"])
+        self.assertEqual(cfg.spotify.client_secret, credentials["SPOTIFY_CLIENT_SECRET"])
+        self.assertEqual(cfg.sources.youtube_api_key, credentials["YOUTUBE_API_KEY"])
+
+    @patch("src.config.load_dotenv")
     def test_session_key_present_with_username_none_boots_cleanly(self, mock_dotenv):
         """verify that configuration with session_key present but username omitted/none boots cleanly without attributeerror."""
         os.environ["LASTFM_API_KEY"] = "valid_api_key"

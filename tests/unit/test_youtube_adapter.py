@@ -9,7 +9,7 @@ import requests
 
 from src.core.models import CanonicalTrack, to_legacy_track
 from src.models import Track
-from src.queue_manager import QueueManager, _track_identifier
+from src.queue_manager import QueueManager
 from src.quota_tracker import QuotaTracker
 from src.sources.exceptions import (
     SourceAuthError,
@@ -117,6 +117,10 @@ class TestYouTubeMetadataNormalizer(unittest.TestCase):
             ("Song Title (Remastered 2011)", "Song Title (Remastered 2011)"),
             ("Song Title (Live at Wembley)", "Song Title (Live at Wembley)"),
             ("Song Title (Official Visualizer)", "Song Title"),
+            ("Song Title (Official HD Video)", "Song Title"),
+            ("Song Title | Official Video [HD]", "Song Title"),
+            ("Lana Del Rey | Video Games", "Lana Del Rey | Video Games"),
+            ("Song Title | Audio Commentary", "Song Title | Audio Commentary"),
             ("Song Title (Clean Version)", "Song Title (Clean Version)"),
             ("Redbone (Live From The Tonight Show Starring Jimmy Fallon)", "Redbone (Live From The Tonight Show Starring Jimmy Fallon)"),
             ("Dear April (Side A - Acoustic)", "Dear April (Side A - Acoustic)"),
@@ -147,6 +151,11 @@ class TestYouTubeMetadataNormalizer(unittest.TestCase):
                 "Artist One, Artist Two - Collaboration Track",
                 None,
                 ("Collaboration Track", ["Artist One", "Artist Two"], "reliable_parsed"),
+            ),
+            (
+                "Lana Del Rey | Video Games",
+                None,
+                ("Video Games", ["Lana Del Rey"], "reliable_parsed"),
             ),
         ]
         for raw, channel, expected in cases:
@@ -181,6 +190,10 @@ class TestYouTubeMetadataNormalizer(unittest.TestCase):
     def test_time_duration_parsing(self):
         self.assertEqual(YouTubeMetadataNormalizer.parse_time_duration("3:45"), 225000)
         self.assertEqual(YouTubeMetadataNormalizer.parse_time_duration("1:02:30"), 3750000)
+        self.assertEqual(YouTubeMetadataNormalizer.parse_time_duration("0:01"), 1000)
+        self.assertIsNone(YouTubeMetadataNormalizer.parse_time_duration("0:00"))
+        self.assertIsNone(YouTubeMetadataNormalizer.parse_time_duration("-3:00"))
+        self.assertIsNone(YouTubeMetadataNormalizer.parse_time_duration("3:-1"))
         self.assertIsNone(YouTubeMetadataNormalizer.parse_time_duration("invalid"))
 
 
@@ -545,6 +558,72 @@ class TestYouTubeAdapterIngestion(unittest.TestCase):
             adapter.fetch_sources(["https://www.youtube.com/playlist?list=PLexhaust"], use_cache_if_available=False)
         self.assertIn("exceeded maximum page limit (2)", str(ctx.exception))
 
+    def test_pagination_default_follows_chain_beyond_former_20_page_cap(self):
+        """default (no caller budget) must follow every continuation to the final track."""
+        total_pages = 23
+
+        def item(index):
+            return {
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": {"videoId": f"vid_page{index}"},
+                    "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": f"Track {index}"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": f"Artist {index}"}]}}},
+                    ],
+                }
+            }
+
+        def continuation_token(index):
+            return {"nextContinuationData": {"continuation": f"token_{index}"}}
+
+        browse_json = {
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "content": {
+                                    "sectionListRenderer": {
+                                        "contents": [
+                                            {
+                                                "musicPlaylistShelfRenderer": {
+                                                    "contents": [item(1)],
+                                                    "continuations": [continuation_token(1)],
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+
+        def continuation_json(index):
+            shelf = {"contents": [item(index)], "continuations": []}
+            if index < total_pages:
+                shelf["continuations"] = [continuation_token(index)]
+            return {"continuationContents": {"musicPlaylistShelfContinuation": shelf}}
+
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.side_effect = [self._make_mock_response(browse_json)] + [
+            self._make_mock_response(continuation_json(index))
+            for index in range(2, total_pages + 1)
+        ]
+
+        adapter = YouTubeAdapter(session=mock_session)
+        self.assertIsNone(adapter.max_pages)
+        tracks = adapter.fetch_sources(
+            ["https://www.youtube.com/playlist?list=PLlongchain"], use_cache_if_available=False
+        )
+
+        self.assertEqual(mock_session.post.call_count, total_pages)
+        self.assertEqual(len(tracks), total_pages)
+        self.assertEqual(tracks[0].title, "Track 1")
+        self.assertEqual(tracks[-1].title, f"Track {total_pages}")
+
     def test_pagination_failure_does_not_overwrite_cache(self):
         """verifies that incomplete pagination failure leaves existing healthy cache completely intact."""
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -804,6 +883,202 @@ class TestYouTubeAdapterIngestion(unittest.TestCase):
         tracks = adapter.fetch_sources(["https://www.youtube.com/playlist?list=PLempty"], use_cache_if_available=False)
         self.assertEqual(tracks, [])
 
+    def test_playlist_follows_current_continuation_shapes(self):
+        """youtubei tokens under continuationEndpoint or a trailing continuation item are followed."""
+
+        def columns(title):
+            return [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": title}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist"}]}}},
+            ]
+
+        def page(video_id, title, continuation=None, trailing=None):
+            items = [
+                {
+                    "musicResponsiveListItemRenderer": {
+                        "playlistItemData": {"videoId": video_id},
+                        "flexColumns": columns(title),
+                    }
+                }
+            ]
+            if trailing:
+                items.append(
+                    {
+                        "continuationItemRenderer": {
+                            "continuationEndpoint": {"continuationCommand": {"token": trailing}}
+                        }
+                    }
+                )
+            shelf = {"contents": items}
+            if continuation:
+                shelf["continuations"] = [continuation]
+            return {
+                "contents": {
+                    "singleColumnBrowseResultsRenderer": {
+                        "tabs": [
+                            {
+                                "tabRenderer": {
+                                    "content": {
+                                        "sectionListRenderer": {
+                                            "contents": [{"musicPlaylistShelfRenderer": shelf}]
+                                        }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+
+        def continuation_page(title):
+            return {
+                "continuationContents": {
+                    "musicPlaylistShelfContinuation": {
+                        "contents": [
+                            {
+                                "musicResponsiveListItemRenderer": {
+                                    "playlistItemData": {"videoId": "vid_second"},
+                                    "flexColumns": columns(title),
+                                }
+                            }
+                        ],
+                        "continuations": [],
+                    }
+                }
+            }
+
+        endpoint = {"continuationEndpoint": {"continuationCommand": {"token": "token_modern"}}}
+        shapes = [("continuation", endpoint, None), ("item", None, "token_modern")]
+        for shape, continuation, trailing in shapes:
+            with self.subTest(shape=shape):
+                mock_session = MagicMock(spec=requests.Session)
+                mock_session.post.side_effect = [
+                    self._make_mock_response(
+                        page("vid_first", "First Track", continuation=continuation, trailing=trailing)
+                    ),
+                    self._make_mock_response(continuation_page("Second Track")),
+                ]
+                adapter = YouTubeAdapter(session=mock_session)
+                tracks = adapter.fetch_sources(
+                    ["https://music.youtube.com/playlist?list=PLmodern"], use_cache_if_available=False
+                )
+                self.assertEqual([track.title for track in tracks], ["First Track", "Second Track"])
+                self.assertEqual(mock_session.post.call_count, 2)
+
+    def test_playlist_continuation_without_token_raises(self):
+        """a present continuation with no token must not return a partial playlist."""
+        page = {
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "content": {
+                                    "sectionListRenderer": {
+                                        "contents": [
+                                            {
+                                                "musicPlaylistShelfRenderer": {
+                                                    "contents": [
+                                                        {
+                                                            "musicResponsiveListItemRenderer": {
+                                                                "playlistItemData": {"videoId": "vid_partial"},
+                                                                "flexColumns": [
+                                                                    {
+                                                                        "musicResponsiveListItemFlexColumnRenderer": {
+                                                                            "text": {"runs": [{"text": "Partial Track"}]}
+                                                                        }
+                                                                    },
+                                                                    {
+                                                                        "musicResponsiveListItemFlexColumnRenderer": {
+                                                                            "text": {"runs": [{"text": "Artist"}]}
+                                                                        }
+                                                                    },
+                                                                ],
+                                                            }
+                                                        }
+                                                    ],
+                                                    "continuations": [{"nextContinuationData": {}}],
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.return_value = self._make_mock_response(page)
+        adapter = YouTubeAdapter(session=mock_session)
+
+        with self.assertRaises(SourceError) as ctx:
+            adapter.fetch_sources(
+                ["https://music.youtube.com/playlist?list=PLbroken"], use_cache_if_available=False
+            )
+        self.assertIn("without a token", str(ctx.exception))
+        self.assertEqual(mock_session.post.call_count, 1)
+
+    def test_zero_duration_fixed_column_is_unknown(self):
+        """0:00 is unknown duration, not a zero-length playable track."""
+        renderer = {
+            "playlistItemData": {"videoId": "vid_live"},
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Live Track"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist"}]}}},
+            ],
+            "fixedColumns": [
+                {"musicResponsiveListItemFixedColumnRenderer": {"text": {"runs": [{"text": "0:00"}]}}}
+            ],
+        }
+        mock_json = {
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "content": {
+                                    "sectionListRenderer": {
+                                        "contents": [
+                                            {
+                                                "musicPlaylistShelfRenderer": {
+                                                    "contents": [{"musicResponsiveListItemRenderer": renderer}]
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.return_value = self._make_mock_response(mock_json)
+        adapter = YouTubeAdapter(session=mock_session)
+
+        tracks = adapter.fetch_sources(
+            ["https://music.youtube.com/playlist?list=PLzerodur"], use_cache_if_available=False
+        )
+        self.assertEqual(len(tracks), 1)
+        self.assertIsNone(tracks[0].duration_ms)
+
+    def test_player_server_error_is_retried_not_downgraded(self):
+        """5xx player failures keep retry semantics instead of producing oEmbed metadata."""
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.return_value = self._make_mock_response(
+            {}, status_code=503, headers={"Retry-After": "30"}
+        )
+        adapter = YouTubeAdapter(session=mock_session)
+
+        with self.assertRaises(SourceTemporaryError) as ctx:
+            adapter.fetch_sources(["https://youtu.be/dQw4w9WgXcQ"], use_cache_if_available=False)
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(ctx.exception.retry_after, 30)
+        mock_session.get.assert_not_called()
+
     def test_http_429_rate_limit_classification_and_retry_after(self):
         """verifies http 429 raises sourcetemporaryerror with retry_after populated."""
         mock_session = MagicMock(spec=requests.Session)
@@ -891,20 +1166,24 @@ class TestYouTubeAdapterIngestion(unittest.TestCase):
             ]
         }
 
-        mock_session = MagicMock(spec=requests.Session)
-        mock_session.get.side_effect = [
-            self._make_mock_response(mock_playlist_items),
-            self._make_mock_response(mock_videos),
-        ]
+        for key in ("valid_test_key_12345", "real_your_youtube_key", "real_placeholder_key"):
+            with self.subTest(api_key=key):
+                mock_session = MagicMock(spec=requests.Session)
+                mock_session.get.side_effect = [
+                    self._make_mock_response(mock_playlist_items),
+                    self._make_mock_response(mock_videos),
+                ]
 
-        adapter = YouTubeAdapter(api_key="valid_test_key_12345", session=mock_session)
-        tracks = adapter.fetch_sources(["https://www.youtube.com/playlist?list=PLdaft"], use_cache_if_available=False)
+                adapter = YouTubeAdapter(api_key=key, session=mock_session)
+                tracks = adapter.fetch_sources(
+                    ["https://www.youtube.com/playlist?list=PLdaft"], use_cache_if_available=False
+                )
 
-        self.assertEqual(len(tracks), 1)
-        self.assertEqual(tracks[0].title, "One More Time")
-        self.assertEqual(tracks[0].artists, ["Daft Punk"])
-        self.assertEqual(tracks[0].duration_ms, 320000)
-        self.assertEqual(tracks[0].external_ids["youtube"], "vid_dp")
+                self.assertEqual(len(tracks), 1)
+                self.assertEqual(tracks[0].title, "One More Time")
+                self.assertEqual(tracks[0].artists, ["Daft Punk"])
+                self.assertEqual(tracks[0].duration_ms, 320000)
+                self.assertEqual(tracks[0].external_ids["youtube"], "vid_dp")
 
     def test_data_api_v3_pagination_cycle_raises_source_error(self):
         """verifies data api v3 raises sourceerror on repeating pagetoken."""
@@ -967,6 +1246,55 @@ class TestYouTubeAdapterIngestion(unittest.TestCase):
             adapter.fetch_sources(["https://www.youtube.com/playlist?list=PLexhaust"], use_cache_if_available=False)
         self.assertIn("exceeded maximum page limit (1)", str(ctx.exception))
 
+    def test_data_api_v3_default_follows_chain_beyond_former_20_page_cap(self):
+        """default (no caller budget) must follow every pageToken to the final track."""
+        total_pages = 23
+
+        def playlist_page(index):
+            page = {
+                "items": [
+                    {
+                        "snippet": {
+                            "title": f"Artist {index} - Track {index}",
+                            "resourceId": {"videoId": f"vid{index}"},
+                            "videoOwnerChannelTitle": f"Artist {index}",
+                        },
+                        "status": {"privacyStatus": "public"},
+                    }
+                ]
+            }
+            if index < total_pages:
+                page["nextPageToken"] = f"token_{index}"
+            return page
+
+        videos_json = {
+            "items": [
+                {
+                    "id": f"vid{index}",
+                    "snippet": {"title": f"Artist {index} - Track {index}", "channelTitle": f"Artist {index}"},
+                    "contentDetails": {"duration": "PT3M"},
+                }
+                for index in range(1, total_pages + 1)
+            ]
+        }
+
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.get.side_effect = [
+            self._make_mock_response(playlist_page(index))
+            for index in range(1, total_pages + 1)
+        ] + [self._make_mock_response(videos_json)]
+
+        adapter = YouTubeAdapter(api_key="valid_key", session=mock_session)
+        self.assertIsNone(adapter.max_pages)
+        tracks = adapter.fetch_sources(
+            ["https://www.youtube.com/playlist?list=PLlongchain"], use_cache_if_available=False
+        )
+
+        self.assertEqual(mock_session.get.call_count, total_pages + 1)
+        self.assertEqual(len(tracks), total_pages)
+        self.assertEqual(tracks[0].title, "Track 1")
+        self.assertEqual(tracks[-1].title, f"Track {total_pages}")
+
     def test_cache_save_and_load_isolation(self):
         """verifies youtube tracks are cached to dedicated cache file and reload cleanly."""
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1016,7 +1344,7 @@ class TestYouTubeAdapterIngestion(unittest.TestCase):
             self.assertIsNone(legacy.spotify_id)
             self.assertEqual(legacy.provider_id, "youtube")
 
-            ident = _track_identifier(legacy)
+            ident = legacy.queue_identity
             self.assertTrue(ident.startswith("youtube::"))
             self.assertNotIn("spotify:", ident)
 

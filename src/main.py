@@ -5,42 +5,25 @@ import sys
 import threading
 from pathlib import Path
 
-# support running directly as 'python src/main.py' or 'python -m src.main'
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from src import __version__
-    from src.config import load_config
-    from src.engine import ScrobblerEngine
-    from src.lastfm_client import (
-        LastFMClient,
-        LastFMAuthError,
-        LastFMAuthTimeoutError,
-        LastFMAuthCancelledError,
-        LastFMTemporaryError,
-        initiate_web_auth,
-        poll_web_auth,
-    )
-    from src.queue_manager import QueueManager
-    from src.quota_tracker import QuotaTracker
-    from src.sources import SourceIngestionService
-    from src.core.local_tracks import load_local_fallback_tracks
-else:
-    from . import __version__
-    from .config import load_config
-    from .engine import ScrobblerEngine
-    from .lastfm_client import (
-        LastFMClient,
-        LastFMAuthError,
-        LastFMAuthTimeoutError,
-        LastFMAuthCancelledError,
-        LastFMTemporaryError,
-        initiate_web_auth,
-        poll_web_auth,
-    )
-    from .queue_manager import QueueManager
-    from .quota_tracker import QuotaTracker
-    from .sources import SourceIngestionService
-    from .core.local_tracks import load_local_fallback_tracks
+
+from src import __version__
+from src.config import load_config
+from src.core.local_tracks import load_local_fallback_tracks
+from src.engine import ScrobblerEngine
+from src.lastfm_client import (
+    LastFMClient,
+    LastFMAuthError,
+    LastFMAuthTimeoutError,
+    LastFMAuthCancelledError,
+    LastFMTemporaryError,
+    initiate_web_auth,
+    poll_web_auth,
+)
+from src.queue_manager import QueueManager
+from src.quota_tracker import QuotaTracker
+from src.sources import SourceIngestionService
 
 
 DOCKER_COMPOSE_TEMPLATE = """services:
@@ -228,7 +211,6 @@ def main():
         )
         sys.exit(1)
 
-    # web authorization handshake
     if not config.lastfm.session_key and not config.lastfm.password:
         logger.info("No LASTFM_SESSION_KEY found. Initiating one-time Last.fm web authorization...")
         try:
@@ -365,7 +347,6 @@ def main():
 
     logger.info(f"Successfully loaded {len(tracks)} track(s) for scrobbling.")
 
-    # authenticate with last.fm
     try:
         lastfm_client = LastFMClient(
             api_key=config.lastfm.api_key,
@@ -381,7 +362,6 @@ def main():
         logger.error(f"Last.fm session verification failed (network error, retry later): {e}")
         sys.exit(1)
 
-    # initialize queue manager
     queue = QueueManager(
         tracks=tracks,
         tracker=tracker,
@@ -389,7 +369,6 @@ def main():
         loop=config.engine.loop,
     )
 
-    # launch scrobbler engine
     engine = ScrobblerEngine(
         config=config,
         lastfm=lastfm_client,

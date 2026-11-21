@@ -9,16 +9,10 @@ from .quota_tracker import QuotaTracker
 logger = logging.getLogger("scrobbler.queue")
 
 
-# tracks can repeat in a playlist, so we track duplicate songs at separate queue positions.
-def _track_identifier(track: Track) -> str:
-    """returns a unique identifier string for a track."""
-    return track.queue_identity
-
-
+# tracks can repeat in a playlist, so duplicate songs keep separate queue positions.
 def _compute_source_hash(tracks: List[Track]) -> str:
     """returns a hash of the original track order."""
-    identifiers = [_track_identifier(t) for t in tracks]
-    serialized = json.dumps(identifiers, separators=(",", ":"))
+    serialized = json.dumps([track.queue_identity for track in tracks], separators=(",", ":"))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
@@ -42,10 +36,9 @@ class QueueManager:
         self._setup_queue()
 
     def _save_permutation(self):
-        """saves the current shuffle order to the database."""
         if not self.tracker or not self.queue:
             return
-        perm = [_track_identifier(t) for t in self.queue]
+        perm = [track.queue_identity for track in self.queue]
         self.tracker.set_state("queue_permutation", json.dumps(perm))
         self.tracker.set_state(
             "queue_source_hash",
@@ -54,7 +47,6 @@ class QueueManager:
         self.tracker.set_state("queue_order_mode", "shuffle")
 
     def _clear_permutation(self):
-        """clears saved shuffle order when shuffle is turned off."""
         if self.tracker:
             self.tracker.set_state("queue_permutation", "")
 
@@ -71,7 +63,7 @@ class QueueManager:
         saved_order_mode = self.tracker.get_state("queue_order_mode") if self.tracker else None
         saved_perm_raw = self.tracker.get_state("queue_permutation") if self.tracker else None
 
-        # infer saved order mode for backwards compatibility with legacy state
+        # legacy rows may store only the permutation or source hash
         if not saved_order_mode:
             if saved_perm_raw and saved_perm_raw.strip():
                 saved_order_mode = "shuffle"
@@ -91,7 +83,7 @@ class QueueManager:
                     if isinstance(saved_perm, list) and len(saved_perm) == len(self.original_tracks):
                         pool = {}
                         for t in self.original_tracks:
-                            tid = _track_identifier(t)
+                            tid = t.queue_identity
                             pool.setdefault(tid, []).append(t)
 
                         reconstructed = []
@@ -196,16 +188,6 @@ class QueueManager:
         if self.tracker:
             self.tracker.set_state("queue_index", str(self.current_index))
 
-    def peek_current_track(self) -> Optional[Track]:
-        """returns the next track without moving the queue position forward."""
-        if not self.queue or self.current_index >= len(self.queue):
-            return None
-        return self.queue[self.current_index]
-
     @property
     def total_tracks(self) -> int:
         return len(self.queue)
-
-    @property
-    def remaining_tracks(self) -> int:
-        return max(0, len(self.queue) - self.current_index)
